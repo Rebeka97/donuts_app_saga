@@ -1,0 +1,100 @@
+using BuildingBlocks;
+using OrderService;
+
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.Configure<SagaOptions>(builder.Configuration.GetSection(SagaOptions.SectionName));
+builder.Services.AddSingleton(TimeProvider.System);
+builder.Services.AddSingleton<OrderSagaStore>();
+builder.Services.AddSingleton<OrderSagaEngine>();
+builder.Services.AddHostedService<OrderWatchdogWorker>();
+
+var app = builder.Build();
+
+app.MapGet("/health", () => Results.Ok(new { service = "OrderService", status = "Healthy" }));
+
+app.MapPost("/orders", (CreateOrderRequest request, OrderSagaEngine engine) =>
+{
+    try
+    {
+        var (saga, createdEvent, reserveCommand) = engine.CreateOrder(request);
+        return Results.Accepted($"/orders/{saga.OrderId}", new
+        {
+            saga.OrderId,
+            saga.SagaId,
+            saga.State,
+            saga.TotalAmount,
+            saga.StepTimeoutAt,
+            saga.SagaExpiresAt,
+            createdEvent,
+            reserveCommand
+        });
+    }
+    catch (ArgumentException ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
+app.MapGet("/orders", (OrderSagaStore store) =>
+    Results.Ok(store.SagasByOrderId.Values.OrderByDescending(s => s.CreatedAt)));
+
+app.MapGet("/orders/{orderId:guid}", (Guid orderId, OrderSagaStore store) =>
+    store.TryGetByOrderId(orderId, out var saga)
+        ? Results.Ok(saga)
+        : Results.NotFound());
+
+app.MapPost("/orders/events/inventory-reserved", (InventoryReservedEvent evt, OrderSagaEngine engine) =>
+{
+    var nextCommand = engine.HandleInventoryReserved(evt);
+    return Results.Ok(new { handled = true, nextCommand });
+});
+
+app.MapPost("/orders/events/inventory-reservation-failed", (InventoryReservationFailedEvent evt, OrderSagaEngine engine) =>
+{
+    var compensationCommand = engine.HandleInventoryReservationFailed(evt);
+    return Results.Ok(new { handled = true, compensationCommand });
+});
+
+app.MapPost("/orders/events/payment-completed", (PaymentCompletedEvent evt, OrderSagaEngine engine) =>
+{
+    engine.HandlePaymentCompleted(evt);
+    return Results.Ok(new { handled = true });
+});
+
+app.MapPost("/orders/events/payment-failed", (PaymentFailedEvent evt, OrderSagaEngine engine) =>
+{
+    var compensationCommand = engine.HandlePaymentFailed(evt);
+    return Results.Ok(new { handled = true, compensationCommand });
+});
+
+app.MapPost("/orders/events/inventory-released", (InventoryReleasedEvent evt, OrderSagaEngine engine) =>
+{
+    engine.HandleInventoryReleased(evt);
+    return Results.Ok(new { handled = true });
+});
+
+app.MapPost("/orders/watchdog/run", (OrderSagaEngine engine) =>
+{
+    var affected = engine.RunWatchdogSweep();
+    return Results.Ok(new { affectedSagas = affected });
+});
+
+app.MapPost("/orders/{orderId:guid}/resolve-attention", (
+    Guid orderId,
+    ResolveAttentionRequest request,
+    OrderSagaEngine engine) =>
+{
+    try
+    {
+        return engine.TryResolveAttention(orderId, request, out var saga)
+            ? Results.Ok(saga)
+            : Results.NotFound();
+    }
+    catch (ArgumentException ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
+app.Run();
