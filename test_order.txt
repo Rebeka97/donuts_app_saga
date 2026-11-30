@@ -1,0 +1,12 @@
+$body = @{
+  totalAmount = 12.50
+  items = @(
+    @{
+      donutId = "11111111-1111-1111-1111-111111111101"
+      quantity = 2
+      unitPrice = 6.25
+    }
+  )
+} | ConvertTo-Json -Depth 4
+
+Invoke-RestMethod -Method Post -Uri "http://localhost:5101/orders" -ContentType "application/json" -Body $body

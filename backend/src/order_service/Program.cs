@@ -4,35 +4,37 @@ using OrderService;
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.Configure<SagaOptions>(builder.Configuration.GetSection(SagaOptions.SectionName));
+builder.Services.Configure<ServiceEndpointsOptions>(builder.Configuration.GetSection(ServiceEndpointsOptions.SectionName));
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<OrderSagaStore>();
 builder.Services.AddSingleton<OrderSagaEngine>();
+builder.Services.AddHttpClient<SagaOrchestrator>();
 builder.Services.AddHostedService<OrderWatchdogWorker>();
 
 var app = builder.Build();
 
 app.MapGet("/health", () => Results.Ok(new { service = "OrderService", status = "Healthy" }));
 
-app.MapPost("/orders", (CreateOrderRequest request, OrderSagaEngine engine) =>
+app.MapPost("/orders", async (
+    CreateOrderRequest request,
+    SagaOrchestrator orchestrator,
+    CancellationToken ct) =>
 {
     try
     {
-        var (saga, createdEvent, reserveCommand) = engine.CreateOrder(request);
-        return Results.Accepted($"/orders/{saga.OrderId}", new
-        {
-            saga.OrderId,
-            saga.SagaId,
-            saga.State,
-            saga.TotalAmount,
-            saga.StepTimeoutAt,
-            saga.SagaExpiresAt,
-            createdEvent,
-            reserveCommand
-        });
+        var saga = await orchestrator.ExecuteOrderSagaAsync(request, ct);
+        return Results.Accepted($"/orders/{saga.OrderId}", saga);
     }
     catch (ArgumentException ex)
     {
         return Results.BadRequest(new { error = ex.Message });
+    }
+    catch (HttpRequestException ex)
+    {
+        return Results.Problem(
+            title: "Downstream service unreachable",
+            detail: ex.Message,
+            statusCode: StatusCodes.Status502BadGateway);
     }
 });
 

@@ -44,6 +44,10 @@ app.*.map.json
 **/GoogleService-Info.plist
 **/google-services.json
 
+# .NET backend build output
+/backend/src/**/bin/
+/backend/src/**/obj/
+
 # Android Studio will place build artifacts here
 /android/app/debug
 /android/app/profile
