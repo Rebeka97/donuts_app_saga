@@ -1,11 +1,30 @@
 {
   "version": 3,
   "targets": {
-    "net8.0": {}
+    "net8.0": {
+      "BuildingBlocks/1.0.0": {
+        "type": "project",
+        "framework": ".NETCoreApp,Version=v8.0",
+        "compile": {
+          "bin/placeholder/BuildingBlocks.dll": {}
+        },
+        "runtime": {
+          "bin/placeholder/BuildingBlocks.dll": {}
+        }
+      }
+    }
   },
-  "libraries": {},
+  "libraries": {
+    "BuildingBlocks/1.0.0": {
+      "type": "project",
+      "path": "../building_blocks/BuildingBlocks.csproj",
+      "msbuildProject": "../building_blocks/BuildingBlocks.csproj"
+    }
+  },
   "projectFileDependencyGroups": {
-    "net8.0": []
+    "net8.0": [
+      "BuildingBlocks >= 1.0.0"
+    ]
   },
   "packageFolders": {
     "C:\\Users\\becca\\.nuget\\packages\\": {},
@@ -39,7 +58,11 @@
       "frameworks": {
         "net8.0": {
           "targetAlias": "net8.0",
-          "projectReferences": {}
+          "projectReferences": {
+            "D:\\Becca\\Flutter projects\\donuts_app_saga\\src\\building_blocks\\BuildingBlocks.csproj": {
+              "projectPath": "D:\\Becca\\Flutter projects\\donuts_app_saga\\src\\building_blocks\\BuildingBlocks.csproj"
+            }
+          }
         }
       },
       "warningProperties": {

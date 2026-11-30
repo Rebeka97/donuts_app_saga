@@ -1708,6 +1708,64 @@
         "build": {
           "build/net6.0/xunit.runner.visualstudio.props": {}
         }
+      },
+      "BuildingBlocks/1.0.0": {
+        "type": "project",
+        "framework": ".NETCoreApp,Version=v8.0",
+        "compile": {
+          "bin/placeholder/BuildingBlocks.dll": {}
+        },
+        "runtime": {
+          "bin/placeholder/BuildingBlocks.dll": {}
+        }
+      },
+      "InventoryService/1.0.0": {
+        "type": "project",
+        "framework": ".NETCoreApp,Version=v8.0",
+        "dependencies": {
+          "BuildingBlocks": "1.0.0"
+        },
+        "compile": {
+          "bin/placeholder/InventoryService.dll": {}
+        },
+        "runtime": {
+          "bin/placeholder/InventoryService.dll": {}
+        },
+        "frameworkReferences": [
+          "Microsoft.AspNetCore.App"
+        ]
+      },
+      "OrderService/1.0.0": {
+        "type": "project",
+        "framework": ".NETCoreApp,Version=v8.0",
+        "dependencies": {
+          "BuildingBlocks": "1.0.0"
+        },
+        "compile": {
+          "bin/placeholder/OrderService.dll": {}
+        },
+        "runtime": {
+          "bin/placeholder/OrderService.dll": {}
+        },
+        "frameworkReferences": [
+          "Microsoft.AspNetCore.App"
+        ]
+      },
+      "PaymentService/1.0.0": {
+        "type": "project",
+        "framework": ".NETCoreApp,Version=v8.0",
+        "dependencies": {
+          "BuildingBlocks": "1.0.0"
+        },
+        "compile": {
+          "bin/placeholder/PaymentService.dll": {}
+        },
+        "runtime": {
+          "bin/placeholder/PaymentService.dll": {}
+        },
+        "frameworkReferences": [
+          "Microsoft.AspNetCore.App"
+        ]
       }
     }
   },
@@ -5497,11 +5555,34 @@
         "xunit.runner.visualstudio.2.5.3.nupkg.sha512",
         "xunit.runner.visualstudio.nuspec"
       ]
+    },
+    "BuildingBlocks/1.0.0": {
+      "type": "project",
+      "path": "../../src/building_blocks/BuildingBlocks.csproj",
+      "msbuildProject": "../../src/building_blocks/BuildingBlocks.csproj"
+    },
+    "InventoryService/1.0.0": {
+      "type": "project",
+      "path": "../../src/inventory_service/InventoryService.csproj",
+      "msbuildProject": "../../src/inventory_service/InventoryService.csproj"
+    },
+    "OrderService/1.0.0": {
+      "type": "project",
+      "path": "../../src/order_service/OrderService.csproj",
+      "msbuildProject": "../../src/order_service/OrderService.csproj"
+    },
+    "PaymentService/1.0.0": {
+      "type": "project",
+      "path": "../../src/payment_service/PaymentService.csproj",
+      "msbuildProject": "../../src/payment_service/PaymentService.csproj"
     }
   },
   "projectFileDependencyGroups": {
     "net8.0": [
+      "InventoryService >= 1.0.0",
       "Microsoft.NET.Test.Sdk >= 17.8.0",
+      "OrderService >= 1.0.0",
+      "PaymentService >= 1.0.0",
       "coverlet.collector >= 6.0.0",
       "xunit >= 2.5.3",
       "xunit.runner.visualstudio >= 2.5.3"
@@ -5539,7 +5620,17 @@
       "frameworks": {
         "net8.0": {
           "targetAlias": "net8.0",
-          "projectReferences": {}
+          "projectReferences": {
+            "D:\\Becca\\Flutter projects\\donuts_app_saga\\src\\inventory_service\\InventoryService.csproj": {
+              "projectPath": "D:\\Becca\\Flutter projects\\donuts_app_saga\\src\\inventory_service\\InventoryService.csproj"
+            },
+            "D:\\Becca\\Flutter projects\\donuts_app_saga\\src\\order_service\\OrderService.csproj": {
+              "projectPath": "D:\\Becca\\Flutter projects\\donuts_app_saga\\src\\order_service\\OrderService.csproj"
+            },
+            "D:\\Becca\\Flutter projects\\donuts_app_saga\\src\\payment_service\\PaymentService.csproj": {
+              "projectPath": "D:\\Becca\\Flutter projects\\donuts_app_saga\\src\\payment_service\\PaymentService.csproj"
+            }
+          }
         }
       },
       "warningProperties": {
