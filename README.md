@@ -36,3 +36,13 @@ Welcome to the Donut Delivery repository! This is a modern mobile/web applicatio
 <br>
 
 Additionally, the ecosystem includes a companion <i>donuts_admin_app</i> designed for administrators to seamlessly manage and upload new donuts and their detailed contents directly to Firebase.
+
+<h2>Firebase configuration</h2>
+Firebase client configuration files (`GoogleService-Info.plist` and
+`google-services.json`) are intentionally excluded from Git. Add the
+project-specific files locally when setting up iOS and Android.
+
+For Windows, provide the Firebase settings at build/run time with Dart defines:
+`FIREBASE_API_KEY`, `FIREBASE_APP_ID`, `FIREBASE_MESSAGING_SENDER_ID`,
+`FIREBASE_PROJECT_ID`, and `FIREBASE_STORAGE_BUCKET`. For example, pass each
+setting as `--dart-define=NAME=value` to `flutter run` or `flutter build`.
