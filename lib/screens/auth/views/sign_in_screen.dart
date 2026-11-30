@@ -47,9 +47,7 @@ class _SignInScreenState extends State<SignInScreen> {
       listener: (context, state) {
         setState(() {
           _loading = state is SignInProcess;
-          _errorMsg = state is SignInFailure
-              ? AppStrings.invalidCredentials
-              : null;
+          _errorMsg = state is SignInFailure ? state.message : null;
         });
       },
       child: Form(

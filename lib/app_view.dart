@@ -32,7 +32,7 @@ class MyAppView extends StatelessWidget {
               ),
               BlocProvider(
                 create: (_) =>
-                    GetDonutBloc(FirebaseDonutRepo())..add(GetDonut()),
+                    GetDonutBloc(UnconfiguredDonutRepo())..add(GetDonut()),
               ),
             ],
             child: const HomeScreen(),

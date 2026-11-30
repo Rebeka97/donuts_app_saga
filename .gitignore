@@ -40,7 +40,7 @@ app.*.symbols
 # Obfuscation related
 app.*.map.json
 
-# Firebase configuration
+# Legacy Firebase configuration files
 **/GoogleService-Info.plist
 **/google-services.json
 

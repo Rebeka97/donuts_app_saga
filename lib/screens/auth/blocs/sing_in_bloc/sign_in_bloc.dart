@@ -13,8 +13,8 @@ class SignInBloc extends Bloc<SignInEvent, SignInState> {
       emit(SignInProcess());
       try {
         await _userRepository.signIn(event.email, event.password);
-      } catch (e) {
-        emit(SignInFailure());
+      } catch (error) {
+        emit(SignInFailure(error.toString()));
       }
     });
     on<SignOutRequired>((event, emit) async => await _userRepository.logOut());

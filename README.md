@@ -13,36 +13,27 @@ Welcome to the Donut Delivery repository! This is a modern mobile/web applicatio
 <br>
 - Special Editions: Discover themed collections such as our Halloween Series and upcoming Christmas Edition (featuring adorable miniature gingerbread cookie toppers).
 <br>
-- User Authentication: Secure user sign-up and sign-in powered by Firebase Authentication.
-<br>
-- Cloud Storage: Dynamic asset management and image storage handled via Firebase Storage.
+- Authentication: Sign-in and sign-up UI is present; backend integration is pending.
 <br>
 - Custom UI Design: Built with a vibrant, playful user interface featuring custom character backgrounds and themes.
 
 <h2>Current Status & Roadmap</h2>
 - <b>Phase 1 (Completed):</b>Content creation, UI asset integration, menu cataloging, and macro data schema finalization.
 <br>
-- <b>Phase 2 (Completed):</b> Core app structure, Firebase Authentication setup, and Firebase Storage integration for dynamic asset delivery.
+- <b>Phase 2 (Completed):</b> Core app structure and authentication UI.
 <br>
 - <b>Phase 3 (In Progress / Upcoming):</b>Shopping cart management, order placement, and checkout flow.
 
 <h2>Tech Stack & Backend</h2>
 - Framework: Flutter (Dart)
 <br>
-- Backend & Services: Firebase (Authentication, Storage)
+- Backend & Services: .NET services are under development and are not connected to the app yet.
 <br>
 - Design & Assets: Custom UI/UX graphics, Figma-inspired styling
 <br>
 <br>
 
-Additionally, the ecosystem includes a companion <i>donuts_admin_app</i> designed for administrators to seamlessly manage and upload new donuts and their detailed contents directly to Firebase.
-
-<h2>Firebase configuration</h2>
-Firebase client configuration files (`GoogleService-Info.plist` and
-`google-services.json`) are intentionally excluded from Git. Add the
-project-specific files locally when setting up iOS and Android.
-
-For Windows, provide the Firebase settings at build/run time with Dart defines:
-`FIREBASE_API_KEY`, `FIREBASE_APP_ID`, `FIREBASE_MESSAGING_SENDER_ID`,
-`FIREBASE_PROJECT_ID`, and `FIREBASE_STORAGE_BUCKET`. For example, pass each
-setting as `--dart-define=NAME=value` to `flutter run` or `flutter build`.
+<h2>Backend status</h2>
+The Flutter app currently has no connected authentication or donut-catalog
+backend. Firebase has been removed; the app opens in its welcome screen, while
+authentication and catalog requests report that their backend is not configured.

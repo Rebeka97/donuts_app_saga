@@ -57,6 +57,8 @@ class _SignUpScreenState extends State<SignUpScreen> {
           setState(() => _loading = state is SignUpProcess);
         } else if (state is SignUpFailure) {
           setState(() => _loading = false);
+          ScaffoldMessenger.of(context)
+              .showSnackBar(SnackBar(content: Text(state.message)));
         }
       },
       child: Form(

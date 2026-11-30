@@ -2,7 +2,6 @@ plugins {
     id "com.android.application"
     id "kotlin-andorid"
     id "dev.flutter.flutter-gradle-plugin"
-    id "com.google.gms.google-services"
 }
 
 android {
@@ -49,6 +48,3 @@ flutter {
     source = "../.."
 }
 
-dependencies {
-    implementation(platform("com.google.firebase:firebase-bom:32.3.1"))
-}

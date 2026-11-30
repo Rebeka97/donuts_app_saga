@@ -17,8 +17,8 @@ class SignUpBloc extends Bloc<SignUpEvent, SignUpState> {
           event.password,
         );
         await _userRepository.setUserData(myUser);
-      } catch (e) {
-        emit(SignUpFailure());
+      } catch (error) {
+        emit(SignUpFailure(error.toString()));
       }
     });
   }
