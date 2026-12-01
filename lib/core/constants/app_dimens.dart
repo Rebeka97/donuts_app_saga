@@ -28,7 +28,7 @@ abstract final class AppDimens {
   static const double detailsButtonHeight = 50;
   static const double imageHeightFactor = 0.9;
   static const double imageOffsetY = -5;
-  static const int descriptionMaxLines = 4;
+  static const int descriptionMaxLines = 6;
   static const int maxNameLength = 30;
   static const int minPasswordLength = 8;
   static const double pagePadding = 20;

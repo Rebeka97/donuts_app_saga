@@ -1,6 +1,7 @@
 import 'package:donut_repository/donut_repository.dart';
 import 'package:donuts_app/components/donut/donut_chip.dart';
 import 'package:donuts_app/components/donut/donut_description_dialog.dart';
+import 'package:donuts_app/components/donut/donut_picture.dart';
 import 'package:donuts_app/components/donut/donut_price.dart';
 import 'package:donuts_app/core/constants/app_colors.dart';
 import 'package:donuts_app/core/constants/app_dimens.dart';
@@ -22,7 +23,7 @@ class DonutCard extends StatelessWidget {
   });
 
   static const EdgeInsets _horizontalPadding = EdgeInsets.symmetric(
-    horizontal: AppDimens.spaceM,
+    horizontal: AppDimens.spaceS,
   );
 
   @override
@@ -40,7 +41,16 @@ class DonutCard extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            _Picture(url: donut.picture),
+            SizedBox(
+              height: 180,
+              width: double.infinity,
+              child: ClipRect(
+                child: Transform.scale(
+                  scale: 1.15,
+                  child: DonutPicture(picture: donut.picture),
+                ),
+              ),
+            ),
             Padding(
               padding: _horizontalPadding,
               child: Row(
@@ -52,7 +62,7 @@ class DonutCard extends StatelessWidget {
                     active: donut.isFilled,
                     activeColor: AppColors.pink,
                   ),
-                  const SizedBox(width: AppDimens.spaceS),
+                  const SizedBox(width: 6),
                   DonutChip(
                     label: donut.isGlazed
                         ? AppStrings.glazed
@@ -68,75 +78,60 @@ class DonutCard extends StatelessWidget {
               padding: _horizontalPadding,
               child: Text(
                 donut.name,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
                   fontWeight: FontWeight.bold,
-                  fontSize: 18.5,
+                  fontSize: 20,
                   fontFamily: AppFonts.poiretOne,
                 ),
               ),
             ),
-            InkWell(
-              onTap: () => showDonutDescriptionDialog(context, donut),
-              child: Padding(
-                padding: _horizontalPadding,
-                child: Text(
-                  donut.description,
-                  maxLines: AppDimens.descriptionMaxLines,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontWeight: FontWeight.w300,
-                    fontSize: 10,
-                    fontFamily: AppFonts.roboto,
-                    color: AppColors.mutedText,
+            Expanded(
+              child: InkWell(
+                onTap: () => showDonutDescriptionDialog(context, donut),
+                child: Padding(
+                  padding: _horizontalPadding,
+                  child: Text(
+                    donut.description,
+                    maxLines: AppDimens.descriptionMaxLines,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w300,
+                      fontSize: 12,
+                      fontFamily: AppFonts.roboto,
+                      color: AppColors.mutedText,
+                    ),
                   ),
                 ),
               ),
             ),
             const SizedBox(height: AppDimens.spaceS),
             Padding(
-              padding: _horizontalPadding,
-              child: Row(
-                children: [
-                  Expanded(
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      alignment: Alignment.centerLeft,
-                      child: DonutPrice(
-                        price: donut.price,
-                        discount: donut.discount,
-                        fontFamily: AppFonts.roboto,
-                        direction: Axis.horizontal,
-                        alignment: CrossAxisAlignment.center,
+              padding: const EdgeInsets.only(bottom: AppDimens.spaceM),
+              child: Padding(
+                padding: _horizontalPadding,
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.centerLeft,
+                        child: DonutPrice(
+                          price: donut.price,
+                          discount: donut.discount,
+                          fontFamily: AppFonts.roboto,
+                          direction: Axis.horizontal,
+                          alignment: CrossAxisAlignment.center,
+                        ),
                       ),
                     ),
-                  ),
-                  _AddButton(onPressed: onAdd ?? () {}),
-                ],
+                    _AddButton(onPressed: onAdd ?? () {}),
+                  ],
+                ),
               ),
             ),
           ],
-        ),
-      ),
-    );
-  }
-}
-
-class _Picture extends StatelessWidget {
-  final String url;
-
-  const _Picture({required this.url});
-
-  @override
-  Widget build(BuildContext context) {
-    return Center(
-      child: ClipRect(
-        child: Align(
-          alignment: Alignment.topCenter,
-          heightFactor: AppDimens.imageHeightFactor,
-          child: Transform.translate(
-            offset: const Offset(0, AppDimens.imageOffsetY),
-            child: Image.network(url, fit: BoxFit.cover),
-          ),
         ),
       ),
     );

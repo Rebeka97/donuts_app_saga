@@ -17,7 +17,7 @@ class DonutChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.all(AppDimens.chipPadding),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(AppDimens.radiusLarge),
         color: active ? activeColor : AppColors.inactiveChip,

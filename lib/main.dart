@@ -1,3 +1,4 @@
+import 'package:donut_repository/donut_repository.dart';
 import 'package:donuts_app/app.dart';
 import 'package:donuts_app/simple_bloc_observer.dart';
 import 'package:flutter/material.dart';
@@ -11,6 +12,11 @@ void main() {
     baseUrl: 'http://localhost:5104',
   );
 
+  final DonutRepo donutRepository = HttpDonutRepository(
+    baseUrl: 'http://localhost:5102',
+    donutsPath: '/donuts',
+  );
+
   Bloc.observer = SimpleBlocObserver();
-  runApp(MainApp(userRepository));
+  runApp(MainApp(userRepository, donutRepository: donutRepository));
 }

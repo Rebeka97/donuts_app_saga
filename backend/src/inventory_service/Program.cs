@@ -8,12 +8,44 @@ builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<InventoryStore>();
 builder.Services.AddSingleton<InventoryEngine>();
 
+builder.Services.AddCors(options =>
+{
+    options.AddDefaultPolicy(policy =>
+    {
+        policy.AllowAnyOrigin()
+              .AllowAnyHeader()
+              .AllowAnyMethod();
+    });
+});
+
 var app = builder.Build();
+
+app.UseCors();
+app.UseStaticFiles();
 
 app.MapGet("/health", () => Results.Ok(new { service = "InventoryService", status = "Healthy" }));
 
 app.MapGet("/inventory", (InventoryStore store) =>
     Results.Ok(store.Items.Values.OrderBy(i => i.Name)));
+
+app.MapGet("/donuts", (HttpRequest request, InventoryStore store) =>
+{
+    var donuts = store.Catalog
+        .Select(i => new
+        {
+            donutId = i.DonutId.ToString(),
+            name = i.Name,
+            description = i.Description,
+            price = i.Price,
+            discount = i.Discount,
+            picture = $"{request.Scheme}://{request.Host}/images/{Uri.EscapeDataString(i.Picture)}",
+            isFilled = i.IsFilled,
+            isGlazed = i.IsGlazed,
+            macros = i.Macros
+        });
+
+    return Results.Ok(donuts);
+});
 
 app.MapPost("/inventory/commands/reserve", (
     MessageEnvelope<ReserveInventoryPayload> command,

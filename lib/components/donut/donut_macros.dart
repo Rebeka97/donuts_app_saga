@@ -36,10 +36,11 @@ class DonutMacros extends StatelessWidget {
       ),
     ];
 
-    return Row(
+    return Wrap(
+      spacing: 10,
+      runSpacing: 10,
       children: [
         for (var i = 0; i < entries.length; i++) ...[
-          if (i > 0) const SizedBox(width: 10),
           MyMacroWidget(label: entries[i].label, icon: entries[i].icon),
         ],
       ],

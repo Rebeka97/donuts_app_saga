@@ -10,7 +10,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
 class MyAppView extends StatelessWidget {
-  const MyAppView({super.key});
+  final DonutRepo donutRepository;
+
+  const MyAppView({super.key, required this.donutRepository});
 
   @override
   Widget build(BuildContext context) {
@@ -31,8 +33,7 @@ class MyAppView extends StatelessWidget {
                 ),
               ),
               BlocProvider(
-                create: (_) =>
-                    GetDonutBloc(UnconfiguredDonutRepo())..add(GetDonut()),
+                create: (_) => GetDonutBloc(donutRepository)..add(GetDonut()),
               ),
             ],
             child: const HomeScreen(),

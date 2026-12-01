@@ -7,11 +7,20 @@ public sealed class DonutStockItem
 {
     public required Guid DonutId { get; init; }
     public required string Name { get; init; }
+    public required string Description { get; init; }
+    public required string Picture { get; init; }
+    public required decimal Price { get; init; }
+    public decimal Discount { get; init; }
+    public bool IsFilled { get; init; }
+    public bool IsGlazed { get; init; }
+    public DonutMacros Macros { get; init; } = new(null, null, null, null);
     public int AvailableQuantity { get; set; }
     public int ReservedQuantity { get; set; }
     public bool SimulateTransientFailure { get; set; }
     public bool SimulatePermanentFailure { get; set; }
 }
+
+public sealed record DonutMacros(int? Calories, int? Protein, int? Fat, int? Carbs);
 
 public sealed record StockMutationResult(
     bool Accepted,
@@ -28,6 +37,7 @@ public sealed record StockFaultSimulationRequest(
 public sealed class InventoryStore
 {
     public ConcurrentDictionary<Guid, DonutStockItem> Items { get; } = new();
+    public List<DonutStockItem> Catalog { get; } = [];
     public ConcurrentDictionary<string, StockMutationResult> ProcessedCommands { get; } = new();
 
     public InventoryStore()
@@ -39,32 +49,95 @@ public sealed class InventoryStore
     {
         var defaults = new[]
         {
-            new DonutStockItem
-            {
-                DonutId = Guid.Parse("11111111-1111-1111-1111-111111111101"),
-                Name = "Classic Glazed",
-                AvailableQuantity = 50,
-                ReservedQuantity = 0
-            },
-            new DonutStockItem
-            {
-                DonutId = Guid.Parse("11111111-1111-1111-1111-111111111102"),
-                Name = "Boston Cream",
-                AvailableQuantity = 30,
-                ReservedQuantity = 0
-            },
-            new DonutStockItem
-            {
-                DonutId = Guid.Parse("11111111-1111-1111-1111-111111111103"),
-                Name = "Strawberry Sprinkle",
-                AvailableQuantity = 25,
-                ReservedQuantity = 0
-            }
+            CreateDonut(21, "Strawberry Velvet Kiss", "strawberry_velvet_kiss.png", 5.99m,
+                "Pure romance in every bite! This artisanal donut is generously filled with a velvety strawberry mascarpone cream, coated in a luscious strawberry glaze, and decorated with dollops of whipped cream crowned with fresh, juicy strawberry halves.",
+                discount: 0.40m),
+            CreateDonut(16, "Peanut Butter Pop", "peanut_butter_pop.png", 6.99m,
+                "A peanut butter lover's dream come true! This donut is filled with a rich and creamy peanut butter cream, coated in a smooth peanut butter glaze, and topped with crunchy chopped peanuts and miniature peanut butter cups."),
+            CreateDonut(14, "Matcha Zen Garden", "matcha_zen_garden.png", 5.55m,
+                "Find your inner peace with every bite! This artisanal donut is filled with a smooth, sweet matcha cream, coated in an authentic green tea matcha glaze, elegantly drizzled with white chocolate lines like a Zen garden, and finished with toasted sesame seeds."),
+            CreateDonut(22, "Triple Choco Overload", "triple_choco_overload.png", 5.99m,
+                "Prepare for the ultimate cocoa awakening! Crafted with a rich chocolate dough, this decadent creation hides a velvety dark truffle filling inside. Drenched in a glossy fudge glaze and crowned with fudgy brownie cubes and a double-chocolate chip medley, it's a chocoholic's wildest dream come true."),
+            CreateDonut(18, "Simple Sugar Dust", "simple_sugar_dust.png", 3.99m,
+                "Pure, nostalgic simplicity in every bite! This artisanal donut features a golden, fluffy dough dusted with a light layer of powdered sugar for a classic melt-in-your-mouth delight.",
+                isFilled: false, isGlazed: false),
+            CreateDonut(17, "Pistachio Paradise", "pistachio_paradise.png", 6.99m,
+                "A luxurious treat for true nut lovers! This artisanal donut features a rich pistachio cream filling, dipped in a silky pistachio glaze, and topped with crunchy chopped pistachios and a hint of fresh mint."),
+            CreateDonut(2, "Blueberry Cloud", "bluberry_cloud.png", 4.55m,
+                "A light and whimsical treat as soft as a cloud! This artisanal donut features a golden, fluffy base dipped in a sweet blueberry glaze and topped with fluffy mini marshmallows.", isFilled: false),
+            CreateDonut(13, "Maple Bacon Crunch", "maple_bacon_crunch.png", 5.99m,
+                "The ultimate sweet and savory masterpiece! This artisanal donut is filled with a rich maple brown sugar cream, coated in a glossy maple glaze, and generously topped with crispy, savory bacon bits for an incredible crunch."),
+            CreateDonut(7, "Cookies & Cream", "cookies_and_cream.png", 5.35m,
+                "A decadent treat for cookie enthusiasts! This artisanal donut features a fluffy cookies-and-cream filling, dipped in a velvety white chocolate glaze, and generously topped with crunchy Oreo cookie chunks and dark cocoa crumbles."),
+            CreateDonut(1, "Blood Orange Blaze", "blood_orange_blaze.png", 5.99m,
+                "A wickedly delicious Halloween creation! This artisanal donut is filled with a tangy blood orange curd, dipped in a glossy crimson blood orange glaze, and topped with crunchy dark cocoa cookie crumbles for a spooky, fiery finish."),
+            CreateDonut(12, "Lemon Mallow Dream", "lemon_mallow_dream.png", 5.55m,
+                "A refreshing harmony of zesty citrus and fluffy sweetness! This artisanal donut features a tangy lemon curd filling, dipped in a zesty lemon white chocolate glaze, and decorated with candied lemon zest, fresh lemon slices, and soft mini marshmallows."),
+            CreateDonut(19, "Starlight", "starlight.png", 4.55m,
+                "A magical, star-studded treat for sweet dreamers! This artisanal donut features a golden, airy base dipped in a vibrant blue glaze and sprinkled with colorful star-shaped candies.",
+                isFilled: false),
+            CreateDonut(6, "Classic Caramel Glaze", "classic_caramel_glaze.png", 4.55m,
+                "Pure, comforting sweetness in every bite! This artisanal donut features a golden, airy base dipped in a smooth, glossy caramel glaze for a timeless melt-in-your-mouth experience.",
+                isFilled: false),
+            CreateDonut(9, "Espresso Macchiato Delight", "espresso_macchiato_delight.png", 5.55m,
+                "A dream come true for coffee lovers! This artisanal donut is generously filled with a smooth, light coffee cream, coated in a glossy coffee-caramel glaze, elegantly drizzled with rich caramel, and finished with roasted chocolate-covered coffee beans."),
+            CreateDonut(23, "Tropical Adventure", "tropical adventure.png", 5.55m,
+                "An exotic getaway in every bite! This artisanal donut features a creamy coconut and tropical fruit filling, topped with a tangy citrus glaze and fine toasted coconut flakes.",
+                discount: 0.56m),
+            CreateDonut(5, "Cinnamon Roll Twist", "cinnamon_roll_twist.png", 3.99m,
+                "A comforting classic with a twist! This unfilled artisanal donut features a uniquely twisted dough texture, generously coated in aromatic cinnamon sugar, and delicately drizzled with a sweet vanilla glaze for that irresistible bakery-fresh taste.",
+                isFilled: false, isGlazed: false),
+            CreateDonut(4, "Choco Hazelnut Luxe", "choco_hazelnut_luxe.png", 6.99m,
+                "A perfect balance of rich chocolate and nutty notes! This artisanal donut features a silky chocolate cream filling, topped with a velvety dark chocolate glaze, roasted hazelnuts, and dark chocolate chunks for the perfect crisp finish.",
+                discount: 1.00m),
+            CreateDonut(24, "Velvet Raspberry Swirl", "velvet_raspberry_swirl.png", 6.99m,
+                "An irresistible blend of creamy and tart flavors! This artisanal donut features a light raspberry mousse filling, dipped in a smooth white chocolate glaze, and topped with freeze-dried raspberries and white chocolate crumbles.",
+                discount: 1.00m),
+            CreateDonut(11, "Lavender Rhapsody", "lavender_rasp_rhapsody.png", 6.99m,
+                "A delicate balance of floral and fruity notes! This artisanal donut features a rich lavender-raspberry jam filling, topped with a velvety lavender glaze, edible lavender flowers, and freeze-dried raspberry crumbles for the perfect crisp finish."),
+            CreateDonut(3, "Cherry Blossom Breeze", "cherry_blossom_breeze.png", 3.99m,
+                "A delicate and graceful treat inspired by springtime blossoms! This unfilled artisanal donut features a soft, golden base coated in a smooth white glaze and sprinkled with colorful, crispy floral and fruit flakes for a light, refreshing crunch.", isFilled: false),
+            CreateDonut(10, "Ghostly Green", "ghostly_green.png", 5.99m,
+                "A spooktacular surprise that pops in every bite! This Halloween special donut features a smooth vanilla cream filling laced with popping candy, topped with a neon green glaze, dark green slime droplets, and chewy sour apple jelly cubes."),
+            CreateDonut(26, "Gingerbread Spice", "cinnamon_roll_twist.png", 5.99m,
+                "Bring the warmth and magic of the holidays straight to your heart! This artisanal donut is filled with a rich, spiced gingerbread cream, coated in a glossy spiced caramel glaze, and decorated with crunchy cookie crumbles and adorable miniature gingerbread figures."),
+            CreateDonut(20, "Strawberry Dream", "strawberry_dream.png", 5.55m,
+                "A refreshing splash of berry goodness! This artisanal donut features a creamy strawberry-yogurt filling, coated in a glossy strawberry glaze, and sprinkled with crunchy freeze-dried strawberry crumbles."),
+            CreateDonut(25, "Witches Brew", "witches_brew.png", 5.99m,
+                "A magical potion converted into a spellbinding donut! This Halloween delight is filled with a rich wild blackberry cream, coated in glossy dark chocolate glaze, and dusted with shimmering purple-and-green popping sugar topped with a colorful candy swirl."),
+            CreateDonut(8, "Cookie Berry Crush", "cookie_berry_crush.png", 6.99m,
+                "A sensational fusion of fruity richness and chocolatey crunch! This artisanal donut features a smooth blueberry cream filling, coated in a vibrant blueberry glaze, and topped with fresh blueberries, chocolate cookie crumbles, and a drizzle of white chocolate icing."),
+            CreateDonut(15, "Mummy's Maple", "mummys_maple.png", 5.99m,
+                "A spooktacular blend of sweet maple and playful design! This artisanal donut features a rich maple syrup filling, wrapped in a mummy-like white icing drizzle and finished with edible sugar eyes.")
         };
 
         foreach (var item in defaults)
         {
             Items[item.DonutId] = item;
+            Catalog.Add(item);
         }
     }
+
+    private static DonutStockItem CreateDonut(
+        int id,
+        string name,
+        string picture,
+        decimal price,
+        string description,
+        bool isFilled = true,
+        bool isGlazed = true,
+        decimal discount = 0) =>
+        new()
+        {
+            DonutId = Guid.Parse($"11111111-1111-1111-1111-1111111111{id:00}"),
+            Name = name,
+            Description = description,
+            Picture = picture,
+            Price = price,
+            Discount = discount,
+            IsFilled = isFilled,
+            IsGlazed = isGlazed,
+            AvailableQuantity = 50,
+            ReservedQuantity = 0
+        };
 }
