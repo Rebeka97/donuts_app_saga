@@ -6,6 +6,11 @@ import 'package:user_repository/user_repository.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+
+  final UserRepository userRepository = HttpUserRepository(
+    baseUrl: 'http://localhost:5104',
+  );
+
   Bloc.observer = SimpleBlocObserver();
-  runApp(MainApp(UnconfiguredUserRepository()));
+  runApp(MainApp(userRepository));
 }
