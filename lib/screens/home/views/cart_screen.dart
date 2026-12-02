@@ -35,79 +35,121 @@ class _CartScreenState extends State<CartScreen> {
 
     setState(() => _isSubmitting = true);
 
-    final messenger = ScaffoldMessenger.of(context);
     final cartCubit = context.read<CartCubit>();
 
     try {
+      var successMessage = widget.onCheckout == null
+          ? 'Your order has been received.'
+          : 'Your order has been placed successfully.';
       if (widget.onCheckout != null) {
         await widget.onCheckout!(state);
-        return;
-      }
+      } else {
+        final payload = {
+          'totalAmount': state.totalPrice,
+          'items': state.items
+              .map(
+                (item) => {
+                  'donutId': item.donut.donutId,
+                  'name': item.donut.name,
+                  'quantity': item.quantity,
+                  'unitPrice': item.effectiveUnitPrice,
+                },
+              )
+              .toList(),
+        };
 
-      final payload = {
-        'totalAmount': state.totalPrice,
-        'items': state.items
-            .map(
-              (item) => {
-                // Igazítsd a BuildingBlocks OrderItemDto pontos JSON mezőihez:
-                'donutId': item.donut.donutId,
-                'name': item.donut.name,
-                'quantity': item.quantity,
-                'unitPrice': item.effectiveUnitPrice,
-              },
-            )
-            .toList(),
-      };
+        final uri = Uri.parse(
+          '${widget.orderServiceBaseUrl.replaceAll(RegExp(r'/+$'), '')}/orders',
+        );
 
-      final uri = Uri.parse(
-        '${widget.orderServiceBaseUrl.replaceAll(RegExp(r'/+$'), '')}/orders',
-      );
+        final response = await http.post(
+          uri,
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode(payload),
+        );
 
-      final response = await http.post(
-        uri,
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode(payload),
-      );
+        if (!context.mounted) return;
 
-      if (!mounted) return;
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          await _showOrderResult(
+            context,
+            succeeded: false,
+            message:
+                'The server could not accept your order (HTTP ${response.statusCode}). ${response.body}',
+          );
+          return;
+        }
 
-      if (response.statusCode >= 200 && response.statusCode < 300) {
-        cartCubit.clear();
-        String message = 'Order placed!';
         try {
           final decoded = jsonDecode(response.body);
           if (decoded is Map<String, dynamic>) {
             final orderId = decoded['orderId'];
             final sagaState = decoded['state'];
             if (orderId != null || sagaState != null) {
-              message =
-                  'Order placed${orderId != null ? ' (#$orderId)' : ''}${sagaState != null ? ' – $sagaState' : ''}';
+              successMessage =
+                  'Your order has been received${orderId != null ? ' (#$orderId)' : ''}${sagaState != null ? ' — $sagaState' : ''}.';
             }
           }
         } on FormatException catch (error) {
           debugPrint('Could not parse order response: $error');
         }
-
-        messenger.showSnackBar(SnackBar(content: Text(message)));
-      } else {
-        messenger.showSnackBar(
-          SnackBar(
-            content: Text(
-              'Order failed (${response.statusCode}): ${response.body}',
-            ),
-          ),
-        );
       }
+
+      if (!context.mounted) return;
+      cartCubit.clear();
+      await _showOrderResult(context, succeeded: true, message: successMessage);
     } catch (e) {
-      if (!mounted) return;
-      messenger.showSnackBar(
-        SnackBar(content: Text('Failed to place order: $e')),
+      if (!context.mounted) return;
+      await _showOrderResult(
+        context,
+        succeeded: false,
+        message: 'We could not place your order. $e',
       );
     } finally {
       if (mounted) {
         setState(() => _isSubmitting = false);
       }
     }
+  }
+
+  Future<void> _showOrderResult(
+    BuildContext context, {
+    required bool succeeded,
+    required String message,
+  }) {
+    final color = succeeded
+        ? AppColors.pink
+        : Theme.of(context).colorScheme.error;
+
+    return showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        icon: Icon(
+          succeeded ? Icons.check_circle_outline : Icons.error_outline,
+          color: color,
+          size: 52,
+        ),
+        title: Text(succeeded ? 'Order confirmed' : 'Order not placed'),
+        content: Text(
+          succeeded
+              ? message
+              : '$message\n\nYour cart is unchanged. Please try again.',
+          textAlign: TextAlign.center,
+        ),
+        actionsAlignment: MainAxisAlignment.center,
+        actions: [
+          TextButton(
+            onPressed: () {
+              Navigator.of(dialogContext).pop();
+              if (succeeded && Navigator.of(context).canPop()) {
+                Navigator.of(context).pop();
+              }
+            },
+            child: Text(succeeded ? 'Continue shopping' : 'Back to cart'),
+          ),
+        ],
+      ),
+    );
   }
 
   @override
