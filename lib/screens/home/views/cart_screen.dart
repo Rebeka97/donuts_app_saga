@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:donuts_app/components/donut/donut_picture.dart';
 import 'package:donuts_app/components/max_width_content.dart';
 import 'package:donuts_app/components/primary_button.dart';
@@ -9,11 +11,104 @@ import 'package:donuts_app/screens/home/blocs/cart/cart.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:http/http.dart' as http;
 
-class CartScreen extends StatelessWidget {
+class CartScreen extends StatefulWidget {
   final Future<void> Function(CartState state)? onCheckout;
+  final String orderServiceBaseUrl;
 
-  const CartScreen({super.key, this.onCheckout});
+  const CartScreen({
+    super.key,
+    this.onCheckout,
+    this.orderServiceBaseUrl = 'http://localhost:5101',
+  });
+
+  @override
+  State<CartScreen> createState() => _CartScreenState();
+}
+
+class _CartScreenState extends State<CartScreen> {
+  bool _isSubmitting = false;
+
+  Future<void> _submitOrder(BuildContext context, CartState state) async {
+    if (_isSubmitting || state.items.isEmpty) return;
+
+    setState(() => _isSubmitting = true);
+
+    final messenger = ScaffoldMessenger.of(context);
+    final cartCubit = context.read<CartCubit>();
+
+    try {
+      if (widget.onCheckout != null) {
+        await widget.onCheckout!(state);
+        return;
+      }
+
+      final payload = {
+        'totalAmount': state.totalPrice,
+        'items': state.items
+            .map(
+              (item) => {
+                // Igazítsd a BuildingBlocks OrderItemDto pontos JSON mezőihez:
+                'donutId': item.donut.donutId,
+                'name': item.donut.name,
+                'quantity': item.quantity,
+                'unitPrice': item.effectiveUnitPrice,
+              },
+            )
+            .toList(),
+      };
+
+      final uri = Uri.parse(
+        '${widget.orderServiceBaseUrl.replaceAll(RegExp(r'/+$'), '')}/orders',
+      );
+
+      final response = await http.post(
+        uri,
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode(payload),
+      );
+
+      if (!mounted) return;
+
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        cartCubit.clear();
+        String message = 'Order placed!';
+        try {
+          final decoded = jsonDecode(response.body);
+          if (decoded is Map<String, dynamic>) {
+            final orderId = decoded['orderId'];
+            final sagaState = decoded['state'];
+            if (orderId != null || sagaState != null) {
+              message =
+                  'Order placed${orderId != null ? ' (#$orderId)' : ''}${sagaState != null ? ' – $sagaState' : ''}';
+            }
+          }
+        } on FormatException catch (error) {
+          debugPrint('Could not parse order response: $error');
+        }
+
+        messenger.showSnackBar(SnackBar(content: Text(message)));
+      } else {
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text(
+              'Order failed (${response.statusCode}): ${response.body}',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      messenger.showSnackBar(
+        SnackBar(content: Text('Failed to place order: $e')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _isSubmitting = false);
+      }
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -50,7 +145,7 @@ class CartScreen extends StatelessWidget {
                   child: ListView.separated(
                     padding: const EdgeInsets.all(AppDimens.pagePadding),
                     itemCount: state.items.length,
-                    separatorBuilder: (_, __) =>
+                    separatorBuilder: (_, _) =>
                         const SizedBox(height: AppDimens.spaceM),
                     itemBuilder: (context, index) {
                       final item = state.items[index];
@@ -100,12 +195,14 @@ class CartScreen extends StatelessWidget {
                             ),
                             IconButton(
                               icon: const Icon(CupertinoIcons.minus_circle),
-                              onPressed: () => context
-                                  .read<CartCubit>()
-                                  .updateQuantity(
-                                    item.donut.donutId,
-                                    item.quantity - 1,
-                                  ),
+                              onPressed: _isSubmitting
+                                  ? null
+                                  : () => context
+                                        .read<CartCubit>()
+                                        .updateQuantity(
+                                          item.donut.donutId,
+                                          item.quantity - 1,
+                                        ),
                             ),
                             Text(
                               '${item.quantity}',
@@ -116,12 +213,14 @@ class CartScreen extends StatelessWidget {
                             ),
                             IconButton(
                               icon: const Icon(CupertinoIcons.plus_circle),
-                              onPressed: () => context
-                                  .read<CartCubit>()
-                                  .updateQuantity(
-                                    item.donut.donutId,
-                                    item.quantity + 1,
-                                  ),
+                              onPressed: _isSubmitting
+                                  ? null
+                                  : () => context
+                                        .read<CartCubit>()
+                                        .updateQuantity(
+                                          item.donut.donutId,
+                                          item.quantity + 1,
+                                        ),
                             ),
                             IconButton(
                               tooltip: 'Remove item',
@@ -129,9 +228,11 @@ class CartScreen extends StatelessWidget {
                                 CupertinoIcons.delete,
                                 color: AppColors.pink,
                               ),
-                              onPressed: () => context
-                                  .read<CartCubit>()
-                                  .removeDonut(item.donut.donutId),
+                              onPressed: _isSubmitting
+                                  ? null
+                                  : () => context.read<CartCubit>().removeDonut(
+                                      item.donut.donutId,
+                                    ),
                             ),
                           ],
                         ),
@@ -177,12 +278,12 @@ class CartScreen extends StatelessWidget {
                           width: double.infinity,
                           height: AppDimens.detailsButtonHeight,
                           child: PrimaryButton(
-                            label: 'Place Order',
-                            onPressed: () async {
-                              if (onCheckout != null) {
-                                await onCheckout!(state);
-                              }
-                            },
+                            label: _isSubmitting
+                                ? 'Placing Order...'
+                                : 'Place Order',
+                            onPressed: _isSubmitting
+                                ? null
+                                : () => _submitOrder(context, state),
                             radius: AppDimens.radiusButton,
                             fontSize: 20,
                             backgroundColor: AppColors.pink,

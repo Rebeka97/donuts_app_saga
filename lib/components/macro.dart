@@ -6,32 +6,37 @@ import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 class MyMacroWidget extends StatelessWidget {
   final String label;
   final FaIconData icon;
+  final double width;
 
-  const MyMacroWidget({super.key, required this.label, required this.icon});
+  const MyMacroWidget({
+    super.key,
+    required this.label,
+    required this.icon,
+    required this.width,
+  });
 
   @override
   Widget build(BuildContext context) {
-    return Expanded(
-      child: Container(
-        padding: const EdgeInsets.all(AppDimens.spaceS),
-        decoration: BoxDecoration(
-          color: AppColors.cardBackground,
-          borderRadius: BorderRadius.circular(AppDimens.radiusCard),
-          boxShadow: const [
-            BoxShadow(
-              offset: Offset(2, 2),
-              blurRadius: 5,
-              color: AppColors.macroShadow,
-            ),
-          ],
-        ),
-        child: Column(
-          children: [
-            FaIcon(icon, color: AppColors.blue),
-            const SizedBox(height: AppDimens.spaceXs),
-            Text(label, style: const TextStyle(fontSize: 10)),
-          ],
-        ),
+    return Container(
+      width: width,
+      padding: const EdgeInsets.all(AppDimens.spaceS),
+      decoration: BoxDecoration(
+        color: AppColors.cardBackground,
+        borderRadius: BorderRadius.circular(AppDimens.radiusCard),
+        boxShadow: const [
+          BoxShadow(
+            offset: Offset(2, 2),
+            blurRadius: 5,
+            color: AppColors.macroShadow,
+          ),
+        ],
+      ),
+      child: Column(
+        children: [
+          FaIcon(icon, color: AppColors.blue),
+          const SizedBox(height: AppDimens.spaceXs),
+          Text(label, style: const TextStyle(fontSize: 10)),
+        ],
       ),
     );
   }

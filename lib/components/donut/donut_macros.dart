@@ -6,6 +6,9 @@ import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 
 class DonutMacros extends StatelessWidget {
   final Macros macros;
+  static const double _spacing = 10;
+  static const double _maxCardWidth = 180;
+  static const double _narrowLayoutBreakpoint = 420;
 
   const DonutMacros({super.key, required this.macros});
 
@@ -36,14 +39,28 @@ class DonutMacros extends StatelessWidget {
       ),
     ];
 
-    return Wrap(
-      spacing: 10,
-      runSpacing: 10,
-      children: [
-        for (var i = 0; i < entries.length; i++) ...[
-          MyMacroWidget(label: entries[i].label, icon: entries[i].icon),
-        ],
-      ],
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final columns = constraints.maxWidth < _narrowLayoutBreakpoint ? 2 : 4;
+        final cardWidth =
+            ((constraints.maxWidth - _spacing * (columns - 1)) / columns)
+                .clamp(0.0, _maxCardWidth)
+                .toDouble();
+
+        return Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          spacing: _spacing,
+          runSpacing: _spacing,
+          children: [
+            for (final entry in entries)
+              MyMacroWidget(
+                label: entry.label,
+                icon: entry.icon,
+                width: cardWidth,
+              ),
+          ],
+        );
+      },
     );
   }
 }

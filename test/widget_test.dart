@@ -1,5 +1,6 @@
 import 'package:donuts_app/app.dart';
 import 'package:donuts_app/components/donut/donut_card.dart';
+import 'package:donuts_app/components/donut/donut_macros.dart';
 import 'package:donuts_app/components/donut/donut_picture.dart';
 import 'package:donuts_app/components/primary_button.dart';
 import 'package:donuts_app/core/constants/app_dimens.dart';
@@ -52,6 +53,28 @@ class _FakeDonutRepository implements DonutRepo {
 }
 
 void main() {
+  testWidgets('donut macros wrap without invalid flex parent data', (
+    WidgetTester tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SizedBox(
+          width: 360,
+          child: DonutMacros(
+            macros: Macros(
+              calories: null,
+              protein: null,
+              fat: null,
+              carbs: null,
+            ),
+          ),
+        ),
+      ),
+    );
+
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('loads donut pictures from bundled assets', (
     WidgetTester tester,
   ) async {
@@ -96,6 +119,7 @@ void main() {
                   GetDonutBloc(_FakeDonutRepository())..add(GetDonut()),
             ),
             BlocProvider(create: (_) => SignInBloc(_FakeUserRepository())),
+            BlocProvider(create: (_) => CartCubit()),
           ],
           child: const MaterialApp(home: HomeScreen()),
         ),
