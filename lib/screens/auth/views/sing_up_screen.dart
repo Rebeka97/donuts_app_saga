@@ -49,7 +49,10 @@ class _SignUpScreenState extends State<SignUpScreen> {
   @override
   Widget build(BuildContext context) {
     final size = MediaQuery.of(context).size;
-    final fieldWidth = size.width * AppDimens.formWidthFactor;
+    final formWidth = size.width
+        .clamp(0.0, AppDimens.maxFormWidth)
+        .toDouble();
+    final fieldWidth = formWidth * AppDimens.formWidthFactor;
 
     return BlocListener<SignUpBloc, SignUpState>(
       listener: (context, state) {
@@ -103,7 +106,7 @@ class _SignUpScreenState extends State<SignUpScreen> {
                 const CircularProgressIndicator()
               else
                 SizedBox(
-                  width: size.width * AppDimens.buttonWidthFactor,
+                  width: formWidth * AppDimens.buttonWidthFactor,
                   child: PrimaryButton(
                     label: AppStrings.signUp,
                     onPressed: _submit,

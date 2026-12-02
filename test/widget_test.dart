@@ -1,8 +1,12 @@
 import 'package:donuts_app/app.dart';
 import 'package:donuts_app/components/donut/donut_card.dart';
 import 'package:donuts_app/components/donut/donut_picture.dart';
+import 'package:donuts_app/components/primary_button.dart';
+import 'package:donuts_app/core/constants/app_dimens.dart';
 import 'package:donuts_app/screens/auth/blocs/sing_in_bloc/sign_in_bloc.dart';
 import 'package:donuts_app/screens/home/blocs/bloc/get_donut_bloc.dart';
+import 'package:donuts_app/screens/home/blocs/cart/cart.dart';
+import 'package:donuts_app/screens/home/views/cart_screen.dart';
 import 'package:donuts_app/screens/home/views/home_screen.dart';
 import 'package:donut_repository/donut_repository.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -118,7 +122,7 @@ void main() {
     expect(fourthDesktopCard.dx, greaterThan(secondDesktopCard.dx));
     expect(fourthDesktopCard.dy, firstDesktopCard.dy);
     expect(fifthDesktopCard.dy, greaterThan(firstDesktopCard.dy));
-    expect(desktopCardSize.width, closeTo(289, 1));
+    expect(desktopCardSize.width, closeTo(255, 1));
     expect(desktopCardSize.height, 420);
 
     await tester.drag(find.byType(GridView), const Offset(0, -1000));
@@ -136,6 +140,58 @@ void main() {
     expect(thirdTabletCard.dy, firstTabletCard.dy);
     expect(fourthTabletCard.dy, greaterThan(firstTabletCard.dy));
 
+    await pumpHomeAtSize(1920, 900);
+    expect(tester.takeException(), isNull);
+    expect(tester.getSize(find.byType(DonutCard).first).width, closeTo(255, 1));
+
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+  });
+
+  testWidgets('cart content is centered and width-capped on large screens', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(1920, 1080);
+    tester.view.devicePixelRatio = 1;
+    final cartCubit = CartCubit()
+      ..addDonut(
+        Donut(
+          donutId: 'test-donut',
+          picture: '',
+          isFilled: true,
+          isGlazed: true,
+          name: 'Test Donut',
+          description: 'A delicious donut.',
+          price: 5,
+          discount: 0,
+          macros: Macros(calories: null, protein: null, fat: null, carbs: null),
+        ),
+      );
+
+    await tester.pumpWidget(
+      BlocProvider.value(
+        value: cartCubit,
+        child: const MaterialApp(home: CartScreen()),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final listRect = tester.getRect(find.byType(ListView));
+    final footerRect = tester.getRect(
+      find.byKey(const ValueKey('cart-summary-footer')),
+    );
+    final orderButtonRect = tester.getRect(find.byType(PrimaryButton));
+    expect(listRect.width, AppDimens.maxContentWidth);
+    expect(listRect.center.dx, 960);
+    expect(footerRect.width, 1920);
+    expect(orderButtonRect.width, lessThan(AppDimens.maxContentWidth));
+    expect(orderButtonRect.center.dx, 960);
+
+    await tester.tap(find.byTooltip('Remove item'));
+    await tester.pumpAndSettle();
+    expect(find.text('Your cart is empty.'), findsOneWidget);
+
+    addTearDown(cartCubit.close);
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
   });

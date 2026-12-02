@@ -41,7 +41,10 @@ class _SignInScreenState extends State<SignInScreen> {
   @override
   Widget build(BuildContext context) {
     final size = MediaQuery.of(context).size;
-    final fieldWidth = size.width * AppDimens.formWidthFactor;
+    final formWidth = size.width
+        .clamp(0.0, AppDimens.maxFormWidth)
+        .toDouble();
+    final fieldWidth = formWidth * AppDimens.formWidthFactor;
 
     return BlocListener<SignInBloc, SignInState>(
       listener: (context, state) {
@@ -80,7 +83,7 @@ class _SignInScreenState extends State<SignInScreen> {
               const CircularProgressIndicator()
             else
               SizedBox(
-                width: size.width * AppDimens.buttonWidthFactor,
+                width: formWidth * AppDimens.buttonWidthFactor,
                 child: PrimaryButton(
                   label: AppStrings.signIn,
                   onPressed: _submit,

@@ -26,6 +26,8 @@ abstract final class AppDimens {
   static const double addButtonSize = 28;
   static const double addButtonIconSize = 16;
   static const double detailsButtonHeight = 50;
+  static const double maxContentWidth = 1100;
+  static const double maxFormWidth = 640;
   static const double imageHeightFactor = 0.9;
   static const double imageOffsetY = -5;
   static const int descriptionMaxLines = 6;

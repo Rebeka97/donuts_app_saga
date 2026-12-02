@@ -1,6 +1,7 @@
 import 'dart:ui';
 
 import 'package:donuts_app/blocs/authentication_bloc/bloc/authentication_bloc.dart';
+import 'package:donuts_app/components/max_width_content.dart';
 import 'package:donuts_app/core/constants/app_colors.dart';
 import 'package:donuts_app/core/constants/app_dimens.dart';
 import 'package:donuts_app/core/constants/app_strings.dart';
@@ -67,42 +68,45 @@ class _WelcomeScreenState extends State<WelcomeScreen>
                 child: Container(),
               ),
               Align(
-                child: SizedBox(
-                  height: size.height / AppDimens.welcomeFormHeightDivisor,
-                  child: Column(
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: _tabsHorizontalPadding,
-                        ),
-                        child: TabBar(
-                          controller: _tabController,
-                          unselectedLabelColor: onSurface.withValues(
-                            alpha: 0.5,
+                child: MaxWidthContent(
+                  maxWidth: AppDimens.maxFormWidth,
+                  child: SizedBox(
+                    height: size.height / AppDimens.welcomeFormHeightDivisor,
+                    child: Column(
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: _tabsHorizontalPadding,
                           ),
-                          labelColor: onSurface,
-                          tabs: const [
-                            _TabLabel(AppStrings.signIn),
-                            _TabLabel(AppStrings.signUp),
-                          ],
-                        ),
-                      ),
-                      Expanded(
-                        child: TabBarView(
-                          controller: _tabController,
-                          children: [
-                            BlocProvider<SignInBloc>(
-                              create: (_) => SignInBloc(userRepository),
-                              child: const SignInScreen(),
+                          child: TabBar(
+                            controller: _tabController,
+                            unselectedLabelColor: onSurface.withValues(
+                              alpha: 0.5,
                             ),
-                            BlocProvider<SignUpBloc>(
-                              create: (_) => SignUpBloc(userRepository),
-                              child: const SignUpScreen(),
-                            ),
-                          ],
+                            labelColor: onSurface,
+                            tabs: const [
+                              _TabLabel(AppStrings.signIn),
+                              _TabLabel(AppStrings.signUp),
+                            ],
+                          ),
                         ),
-                      ),
-                    ],
+                        Expanded(
+                          child: TabBarView(
+                            controller: _tabController,
+                            children: [
+                              BlocProvider<SignInBloc>(
+                                create: (_) => SignInBloc(userRepository),
+                                child: const SignInScreen(),
+                              ),
+                              BlocProvider<SignUpBloc>(
+                                create: (_) => SignUpBloc(userRepository),
+                                child: const SignUpScreen(),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),

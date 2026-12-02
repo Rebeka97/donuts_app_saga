@@ -5,6 +5,7 @@ import 'package:donuts_app/core/theme/app_theme.dart';
 import 'package:donuts_app/screens/auth/blocs/sing_in_bloc/sign_in_bloc.dart';
 import 'package:donuts_app/screens/auth/views/welcome_screen.dart';
 import 'package:donuts_app/screens/home/blocs/bloc/get_donut_bloc.dart';
+import 'package:donuts_app/screens/home/blocs/cart/cart.dart';
 import 'package:donuts_app/screens/home/views/home_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -34,6 +35,9 @@ class MyAppView extends StatelessWidget {
               ),
               BlocProvider(
                 create: (_) => GetDonutBloc(donutRepository)..add(GetDonut()),
+              ),
+              BlocProvider(
+                create: (_) => CartCubit(),
               ),
             ],
             child: const HomeScreen(),

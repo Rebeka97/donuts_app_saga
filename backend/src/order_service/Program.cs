@@ -11,7 +11,19 @@ builder.Services.AddSingleton<OrderSagaEngine>();
 builder.Services.AddHttpClient<SagaOrchestrator>();
 builder.Services.AddHostedService<OrderWatchdogWorker>();
 
+builder.Services.AddCors(options =>
+{
+    options.AddDefaultPolicy(policy =>
+    {
+        policy.AllowAnyOrigin()
+              .AllowAnyHeader()
+              .AllowAnyMethod();
+    });
+});
+
 var app = builder.Build();
+
+app.UseCors();
 
 app.MapGet("/health", () => Results.Ok(new { service = "OrderService", status = "Healthy" }));
 
