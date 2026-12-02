@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using BuildingBlocks;
+using Microsoft.EntityFrameworkCore;
 
 namespace OrderService;
 
@@ -45,9 +46,62 @@ public sealed record ResolveAttentionRequest(
 
 public sealed class OrderSagaStore
 {
+    private readonly IDbContextFactory<OrderDbContext> _dbContextFactory;
+
     public ConcurrentDictionary<Guid, OrderSagaRecord> SagasByOrderId { get; } = new();
     public ConcurrentDictionary<Guid, Guid> OrderIdBySagaId { get; } = new();
     public ConcurrentDictionary<string, DateTimeOffset> ProcessedEventKeys { get; } = new();
+
+    public OrderSagaStore(IDbContextFactory<OrderDbContext> dbContextFactory)
+    {
+        _dbContextFactory = dbContextFactory;
+
+        using var database = _dbContextFactory.CreateDbContext();
+        var storedOrders = database.Orders
+            .Include(order => order.Items)
+            .Include(order => order.AuditTrail)
+            .AsNoTracking()
+            .ToList();
+
+        foreach (var storedOrder in storedOrders)
+        {
+            var saga = FromEntity(storedOrder);
+            SagasByOrderId[saga.OrderId] = saga;
+            OrderIdBySagaId[saga.SagaId] = saga.OrderId;
+        }
+    }
+
+    public void Add(OrderSagaRecord saga)
+    {
+        Save(saga);
+        SagasByOrderId[saga.OrderId] = saga;
+        OrderIdBySagaId[saga.SagaId] = saga.OrderId;
+    }
+
+    public void Save(OrderSagaRecord saga)
+    {
+        using var database = _dbContextFactory.CreateDbContext();
+        var storedOrder = database.Orders
+            .Include(order => order.Items)
+            .Include(order => order.AuditTrail)
+            .SingleOrDefault(order => order.OrderId == saga.OrderId);
+
+        if (storedOrder is null)
+        {
+            storedOrder = new OrderSagaEntity { OrderId = saga.OrderId };
+            database.Orders.Add(storedOrder);
+        }
+        else
+        {
+            database.OrderItems.RemoveRange(storedOrder.Items);
+            database.AuditTrail.RemoveRange(storedOrder.AuditTrail);
+            storedOrder.Items.Clear();
+            storedOrder.AuditTrail.Clear();
+        }
+
+        CopyToEntity(saga, storedOrder);
+        database.SaveChanges();
+    }
 
     public bool TryGetByOrderId(Guid orderId, out OrderSagaRecord saga) =>
         SagasByOrderId.TryGetValue(orderId, out saga!);
@@ -57,5 +111,71 @@ public sealed class OrderSagaStore
         saga = null!;
         return OrderIdBySagaId.TryGetValue(sagaId, out var orderId) &&
                SagasByOrderId.TryGetValue(orderId, out saga!);
+    }
+
+    private static OrderSagaRecord FromEntity(OrderSagaEntity entity)
+    {
+        var saga = new OrderSagaRecord
+        {
+            OrderId = entity.OrderId,
+            SagaId = entity.SagaId,
+            TotalAmount = entity.TotalAmount,
+            Items = entity.Items
+                .OrderBy(item => item.Id)
+                .Select(item => new OrderItemDto(
+                    item.DonutId,
+                    item.Name,
+                    item.Quantity,
+                    item.UnitPrice))
+                .ToArray(),
+            CreatedAt = entity.CreatedAt,
+            StepTimeoutAt = entity.StepTimeoutAt,
+            SagaExpiresAt = entity.SagaExpiresAt,
+            State = entity.State,
+            RetryCount = entity.RetryCount,
+            PaymentIdempotencyKey = entity.PaymentIdempotencyKey,
+            ExternalTransactionId = entity.ExternalTransactionId,
+            FailureReason = entity.FailureReason,
+            OperatorNote = entity.OperatorNote,
+            UpdatedAt = entity.UpdatedAt
+        };
+        saga.AuditTrail.AddRange(entity.AuditTrail.OrderBy(entry => entry.Id).Select(entry => new AuditLogEntry(
+            entry.OccurredAt,
+            entry.EventType,
+            entry.StateAfter,
+            entry.Details)));
+        return saga;
+    }
+
+    private static void CopyToEntity(OrderSagaRecord saga, OrderSagaEntity entity)
+    {
+        entity.SagaId = saga.SagaId;
+        entity.TotalAmount = saga.TotalAmount;
+        entity.CreatedAt = saga.CreatedAt;
+        entity.StepTimeoutAt = saga.StepTimeoutAt;
+        entity.SagaExpiresAt = saga.SagaExpiresAt;
+        entity.State = saga.State;
+        entity.RetryCount = saga.RetryCount;
+        entity.PaymentIdempotencyKey = saga.PaymentIdempotencyKey;
+        entity.ExternalTransactionId = saga.ExternalTransactionId;
+        entity.FailureReason = saga.FailureReason;
+        entity.OperatorNote = saga.OperatorNote;
+        entity.UpdatedAt = saga.UpdatedAt;
+        entity.Items = saga.Items.Select(item => new OrderItemEntity
+        {
+            OrderId = saga.OrderId,
+            DonutId = item.DonutId,
+            Name = item.Name,
+            Quantity = item.Quantity,
+            UnitPrice = item.UnitPrice
+        }).ToList();
+        entity.AuditTrail = saga.AuditTrail.Select(entry => new OrderAuditEntryEntity
+        {
+            OrderId = saga.OrderId,
+            OccurredAt = entry.OccurredAt,
+            EventType = entry.EventType,
+            StateAfter = entry.StateAfter,
+            Details = entry.Details
+        }).ToList();
     }
 }

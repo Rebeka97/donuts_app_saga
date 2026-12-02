@@ -10,6 +10,7 @@ import 'package:donuts_app/screens/home/blocs/bloc/get_donut_bloc.dart';
 import 'package:donuts_app/screens/home/blocs/cart/cart.dart';
 import 'package:donuts_app/screens/home/views/cart_screen.dart';
 import 'package:donuts_app/screens/home/views/details_screen.dart';
+import 'package:donuts_app/screens/home/views/orders_screen.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -40,32 +41,49 @@ class HomeScreen extends StatelessWidget {
           ],
         ),
         actions: [
-          BlocBuilder<CartCubit, CartState>(
-            builder: (context, cartState) {
-              return IconButton(
-                onPressed: () {
-                  final cartCubit = context.read<CartCubit>();
+          PopupMenuButton<_HomeMenuAction>(
+            onSelected: (action) {
+              switch (action) {
+                case _HomeMenuAction.orders:
                   Navigator.push(
                     context,
-                    MaterialPageRoute(
-                      builder: (_) => BlocProvider.value(
-                        value: cartCubit,
-                        child: const CartScreen(),
-                      ),
-                    ),
+                    MaterialPageRoute(builder: (_) => const OrdersScreen()),
                   );
-                },
-                icon: Badge(
-                  isLabelVisible: cartState.totalCount > 0,
-                  label: Text('${cartState.totalCount}'),
-                  child: const Icon(CupertinoIcons.cart),
-                ),
-              );
+                case _HomeMenuAction.signOut:
+                  context.read<SignInBloc>().add(SignOutRequired());
+              }
             },
+            itemBuilder: (context) => const [
+              PopupMenuItem(
+                value: _HomeMenuAction.orders,
+                child: Text('Order history'),
+              ),
+              PopupMenuItem(
+                value: _HomeMenuAction.signOut,
+                child: Text('Sign out'),
+              ),
+            ],
           ),
-          IconButton(
-            onPressed: () => context.read<SignInBloc>().add(SignOutRequired()),
-            icon: const Icon(CupertinoIcons.arrow_right_to_line),
+          BlocBuilder<CartCubit, CartState>(
+            builder: (context, cartState) => IconButton(
+              onPressed: () {
+                final cartCubit = context.read<CartCubit>();
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => BlocProvider.value(
+                      value: cartCubit,
+                      child: const CartScreen(),
+                    ),
+                  ),
+                );
+              },
+              icon: Badge(
+                isLabelVisible: cartState.totalCount > 0,
+                label: Text('${cartState.totalCount}'),
+                child: const Icon(CupertinoIcons.cart),
+              ),
+            ),
           ),
         ],
       ),
@@ -92,6 +110,8 @@ class HomeScreen extends StatelessWidget {
     );
   }
 }
+
+enum _HomeMenuAction { orders, signOut }
 
 class _DonutGrid extends StatelessWidget {
   final List<Donut> donuts;

@@ -1,10 +1,17 @@
 using BuildingBlocks;
+using Microsoft.EntityFrameworkCore;
 using OrderService;
 
 var builder = WebApplication.CreateBuilder(args);
 
+var databasePath = Path.Combine(builder.Environment.ContentRootPath, "orders.db");
+var connectionString = builder.Configuration.GetConnectionString("Orders")
+    ?? $"Data Source={databasePath}";
+
 builder.Services.Configure<SagaOptions>(builder.Configuration.GetSection(SagaOptions.SectionName));
 builder.Services.Configure<ServiceEndpointsOptions>(builder.Configuration.GetSection(ServiceEndpointsOptions.SectionName));
+builder.Services.AddDbContextFactory<OrderDbContext>(options =>
+    options.UseSqlite(connectionString));
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<OrderSagaStore>();
 builder.Services.AddSingleton<OrderSagaEngine>();
@@ -22,6 +29,12 @@ builder.Services.AddCors(options =>
 });
 
 var app = builder.Build();
+
+await using (var scope = app.Services.CreateAsyncScope())
+{
+    var database = scope.ServiceProvider.GetRequiredService<OrderDbContext>();
+    await database.Database.EnsureCreatedAsync();
+}
 
 app.UseCors();
 

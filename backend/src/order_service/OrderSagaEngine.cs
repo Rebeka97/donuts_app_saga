@@ -53,8 +53,7 @@ public sealed class OrderSagaEngine
             saga.State,
             $"Order created with total {request.TotalAmount:F2} and {saga.Items.Count} item(s)."));
 
-        _store.SagasByOrderId[orderId] = saga;
-        _store.OrderIdBySagaId[sagaId] = orderId;
+        _store.Add(saga);
 
         var createdEvent = new OrderCreatedEvent(
             orderId,
@@ -98,6 +97,7 @@ public sealed class OrderSagaEngine
                     nameof(InventoryReservedEvent),
                     saga.State,
                     $"Ignored duplicate or out-of-order InventoryReservedEvent in state {saga.State}."));
+                _store.Save(saga);
                 return null;
             }
 
@@ -112,6 +112,7 @@ public sealed class OrderSagaEngine
 
             var paymentKey = $"pay:{saga.SagaId}";
             saga.PaymentIdempotencyKey = paymentKey;
+            _store.Save(saga);
 
             return new MessageEnvelope<ProcessPaymentPayload>(
                 MessageId: Guid.NewGuid(),
@@ -150,6 +151,7 @@ public sealed class OrderSagaEngine
                     nameof(InventoryReservationFailedEvent),
                     saga.State,
                     $"Permanent business failure during inventory reservation: {evt.Reason}"));
+                _store.Save(saga);
                 return null;
             }
 
@@ -159,6 +161,7 @@ public sealed class OrderSagaEngine
                 nameof(InventoryReservationFailedEvent),
                 saga.State,
                 $"Inventory reservation failed ({evt.ErrorKind}): {evt.Reason}. Order cancelled."));
+            _store.Save(saga);
 
             return new MessageEnvelope<ReleaseInventoryPayload>(
                 MessageId: Guid.NewGuid(),
@@ -194,6 +197,7 @@ public sealed class OrderSagaEngine
                 nameof(PaymentCompletedEvent),
                 saga.State,
                 $"Payment succeeded (tx={evt.ExternalTransactionId}); saga completed."));
+            _store.Save(saga);
         }
     }
 
@@ -223,6 +227,7 @@ public sealed class OrderSagaEngine
                     nameof(PaymentFailedEvent),
                     saga.State,
                     $"Escalated to NeedsAttention (unknownOutcome={evt.WasUnknownOutcome}, kind={evt.ErrorKind}): {evt.Reason}"));
+                _store.Save(saga);
                 return null;
             }
 
@@ -232,6 +237,7 @@ public sealed class OrderSagaEngine
                 nameof(PaymentFailedEvent),
                 saga.State,
                 $"Payment failed: {evt.Reason}. Compensating inventory reservation."));
+            _store.Save(saga);
 
             return new MessageEnvelope<ReleaseInventoryPayload>(
                 MessageId: Guid.NewGuid(),
@@ -279,6 +285,8 @@ public sealed class OrderSagaEngine
                     saga.State,
                     $"Inventory release failed; requires operator attention. Note: {evt.Note}"));
             }
+
+            _store.Save(saga);
         }
     }
 
@@ -312,6 +320,7 @@ public sealed class OrderSagaEngine
                         "WatchdogLifetimeExpired",
                         saga.State,
                         "Saga exceeded MaxSagaLifetime; escalated to NeedsAttention."));
+                    _store.Save(saga);
                     continue;
                 }
 
@@ -325,6 +334,7 @@ public sealed class OrderSagaEngine
                     "WatchdogStepTimeout",
                     saga.State,
                     $"Watchdog triggered timeout handling; transitioned to {saga.State}."));
+                _store.Save(saga);
             }
         }
 
@@ -351,12 +361,13 @@ public sealed class OrderSagaEngine
                 "OperatorResolved",
                 saga.State,
                 $"Operator set state to {request.TargetState}: {request.OperatorNote}"));
+            _store.Save(saga);
             updated = saga;
             return true;
         }
     }
 
-    private static void RecordInconsistent(OrderSagaRecord saga, string eventType, string details, DateTimeOffset now)
+    private void RecordInconsistent(OrderSagaRecord saga, string eventType, string details, DateTimeOffset now)
     {
         saga.State = SagaState.Inconsistent;
         saga.UpdatedAt = now;
@@ -365,5 +376,6 @@ public sealed class OrderSagaEngine
             eventType,
             saga.State,
             $"INCONSISTENT: {details}"));
+        _store.Save(saga);
     }
 }

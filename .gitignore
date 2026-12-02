@@ -34,6 +34,11 @@ migrate_working_dir/
 /build/
 /coverage/
 
+# Local service databases
+**/*.db
+**/*.db-shm
+**/*.db-wal
+
 # Symbolication related
 app.*.symbols
 

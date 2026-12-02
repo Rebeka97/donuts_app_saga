@@ -27,13 +27,13 @@ Welcome to the Donut Delivery repository! This is a modern mobile/web applicatio
 <h2>Tech Stack & Backend</h2>
 - Framework: Flutter (Dart)
 <br>
-- Backend & Services: .NET services are under development and are not connected to the app yet.
+- Backend & Services: .NET authentication and order saga services are available for local development; Flutter integration is still in progress.
 <br>
 - Design & Assets: Custom UI/UX graphics, Figma-inspired styling
 <br>
 <br>
 
 <h2>Backend status</h2>
-The Flutter app currently has no connected authentication or donut-catalog
-backend. Firebase has been removed; the app opens in its welcome screen, while
-authentication and catalog requests report that their backend is not configured.
+Firebase has been removed. The Flutter app's authentication and catalog
+integration is still in progress. Local backend setup, service ports, and demo
+authentication credentials are documented in [backend/README.md](./backend/README.md).
