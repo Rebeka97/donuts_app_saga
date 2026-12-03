@@ -78,8 +78,8 @@ dotnet test tests/donut_saga_tests/DonutSaga.Tests.csproj -p:BaseOutputPath=.tem
 AuthService creates a demo account on first startup if it does not already
 exist:
 
-- Email: `demo@donuts.app`
-- Password: `Demo123!`
+- Email: `test@gmail.com`
+- Password: `Test123`
 
 This account is for local evaluation only. User records and order saga state
 survive service restarts; bearer tokens remain in memory and must be obtained

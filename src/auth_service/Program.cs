@@ -43,7 +43,7 @@ await using (var scope = app.Services.CreateAsyncScope())
     var database = scope.ServiceProvider.GetRequiredService<AuthDbContext>();
     await database.Database.EnsureCreatedAsync();
 
-    const string demoEmail = "demo@donuts.app";
+    const string demoEmail = "test@gmail.com";
     var normalizedDemoEmail = NormalizeEmail(demoEmail);
     if (!await database.Users.AnyAsync(user => user.NormalizedEmail == normalizedDemoEmail))
     {
@@ -57,7 +57,7 @@ await using (var scope = app.Services.CreateAsyncScope())
             PasswordHash = string.Empty
         };
         demoUser.PasswordHash = new PasswordHasher<AuthUser>()
-            .HashPassword(demoUser, "Demo123!");
+            .HashPassword(demoUser, "Test123");
         database.Users.Add(demoUser);
         await database.SaveChangesAsync();
     }
