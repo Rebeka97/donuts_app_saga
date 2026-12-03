@@ -1,6 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
-using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using BuildingBlocks;
 using InventoryService;
@@ -11,8 +11,8 @@ using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Options;
 using Microsoft.EntityFrameworkCore;
 using OrderService;
 using PaymentService;
@@ -49,9 +49,7 @@ public sealed class OrderSagaEndToEndTests
     [Fact]
     public async Task Transient_payment_failure_retries_idempotently_and_compensates_inventory()
     {
-        using var rig = new SagaTestRig(
-            PaymentSimulation.TransientFailure,
-            maxRetries: 1);
+        using var rig = new SagaTestRig(PaymentSimulation.TransientFailure, maxRetries: 1);
         rig.AssertDatabaseIsolation();
         var donut = await rig.GetDonutAsync();
 
@@ -65,9 +63,9 @@ public sealed class OrderSagaEndToEndTests
             entry.StateAfter == SagaState.Cancelled);
         Assert.Equal(2, rig.PaymentProcessAttempts);
 
-        var payments = await rig.GetPaymentsAsync();
-        var payment = Assert.Single(payments);
+        var payment = Assert.Single(await rig.GetPaymentsAsync());
         Assert.Equal(PaymentStatus.Failed, payment.Status);
+        Assert.Equal(1, payment.RetryCount);
 
         var currentStock = await rig.GetDonutAsync();
         Assert.Equal(50, currentStock.AvailableQuantity);
@@ -117,6 +115,199 @@ public sealed class OrderSagaEndToEndTests
         var payment = Assert.Single(await rig.GetPaymentsAsync());
         Assert.Equal(PaymentStatus.Failed, payment.Status);
         Assert.Equal(ErrorKind.PermanentBusinessError, payment.ErrorKind);
+    }
+
+    [Fact]
+    public async Task Unknown_payment_outcome_can_be_reconciled_to_success()
+    {
+        using var rig = new SagaTestRig(PaymentSimulation.UnknownOutcome);
+        var donut = await rig.GetDonutAsync();
+        var saga = await rig.PlaceOrderAsync(donut);
+        var payment = Assert.Single(await rig.GetPaymentsAsync());
+
+        Assert.Equal(SagaState.NeedsAttention, saga.State);
+        var incidents = await rig.OrderClient.GetFromJsonAsync<OperatorIncidentResponse[]>(
+            "/orders/operations/incidents");
+        Assert.Contains(incidents!, incident =>
+            incident.SagaId == saga.SagaId &&
+            incident.IncidentType == nameof(PaymentFailedEvent));
+        var status = await rig.PaymentClient.GetFromJsonAsync<PaymentRecord>(
+            $"/payments/{Uri.EscapeDataString(payment.IdempotencyKey)}");
+        Assert.Equal(PaymentStatus.PendingReconciliation, status!.Status);
+
+        using var response = await rig.PaymentClient.PostAsJsonAsync(
+            "/payments/reconcile",
+            new ResolvePaymentReconciliationRequest(
+                payment.IdempotencyKey,
+                PaymentStatus.Succeeded,
+                "Provider inquiry confirmed success."));
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+        var completed = await rig.WaitForOrderAsync(saga.OrderId, SagaState.Completed);
+        Assert.Contains(completed.AuditTrail, entry =>
+            entry.EventType == nameof(PaymentCompletedEvent));
+        var openIncidents = await rig.OrderClient.GetFromJsonAsync<OperatorIncidentResponse[]>(
+            "/orders/operations/incidents");
+        Assert.Empty(openIncidents!);
+        var reconciledPayment = await rig.PaymentClient.GetFromJsonAsync<PaymentRecord>(
+            $"/payments/{Uri.EscapeDataString(payment.IdempotencyKey)}");
+        Assert.Equal(PaymentStatus.Succeeded, reconciledPayment!.Status);
+    }
+
+    [Fact]
+    public async Task Confirmed_payment_cancellation_releases_inventory_and_cancels_order()
+    {
+        using var rig = new SagaTestRig(PaymentSimulation.UnknownOutcome);
+        var donut = await rig.GetDonutAsync();
+        var saga = await rig.PlaceOrderAsync(donut);
+        var payment = Assert.Single(await rig.GetPaymentsAsync());
+
+        using var response = await rig.PaymentClient.PostAsJsonAsync(
+            "/payments/reconcile",
+            new ResolvePaymentReconciliationRequest(
+                payment.IdempotencyKey,
+                PaymentStatus.Cancelled,
+                "Provider inquiry confirmed cancellation."));
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+        var cancelled = await rig.WaitForOrderAsync(saga.OrderId, SagaState.Cancelled);
+        Assert.Contains(cancelled.AuditTrail, entry =>
+            entry.EventType == nameof(PaymentCancelledEvent));
+        var currentStock = await rig.GetDonutAsync();
+        Assert.Equal(50, currentStock.AvailableQuantity);
+        Assert.Equal(0, currentStock.ReservedQuantity);
+    }
+
+    [Fact]
+    public async Task Expired_payment_command_is_not_processed()
+    {
+        using var rig = new SagaTestRig(PaymentSimulation.None);
+        var now = DateTimeOffset.UtcNow;
+        var command = new MessageEnvelope<ProcessPaymentPayload>(
+            Guid.NewGuid(),
+            Guid.NewGuid(),
+            now.AddMinutes(-2),
+            now.AddMinutes(-1),
+            "pay:expired-test",
+            0,
+            new ProcessPaymentPayload(Guid.NewGuid(), 12.50m, "USD"));
+
+        using var response = await rig.PaymentClient.PostAsJsonAsync(
+            "/payments/commands/process",
+            command);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+        var payments = await rig.GetPaymentsAsync();
+        Assert.Empty(payments);
+        var outcome = await response.Content.ReadFromJsonAsync<PaymentFailedEvent>();
+        Assert.Contains("expired", outcome!.Reason, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Repeated_payment_command_with_same_idempotency_key_is_processed_once()
+    {
+        using var rig = new SagaTestRig(PaymentSimulation.None);
+        var now = DateTimeOffset.UtcNow;
+        var command = new MessageEnvelope<ProcessPaymentPayload>(
+            Guid.NewGuid(),
+            Guid.NewGuid(),
+            now,
+            now.AddMinutes(1),
+            "pay:duplicate-test",
+            0,
+            new ProcessPaymentPayload(Guid.NewGuid(), 12.50m, "USD"));
+
+        using var firstResponse = await rig.PaymentClient.PostAsJsonAsync(
+            "/payments/commands/process",
+            command);
+        using var secondResponse = await rig.PaymentClient.PostAsJsonAsync(
+            "/payments/commands/process",
+            command);
+
+        var first = await firstResponse.Content.ReadFromJsonAsync<PaymentCompletedEvent>();
+        var second = await secondResponse.Content.ReadFromJsonAsync<PaymentCompletedEvent>();
+        Assert.Equal(first!.ExternalTransactionId, second!.ExternalTransactionId);
+        Assert.Single(await rig.GetPaymentsAsync());
+
+        using var duplicateResolution = await rig.PaymentClient.PostAsJsonAsync(
+            "/payments/reconcile",
+            new ResolvePaymentReconciliationRequest(
+                "pay:duplicate-test",
+                PaymentStatus.Succeeded));
+        using var invalidResolution = await rig.PaymentClient.PostAsJsonAsync(
+            "/payments/reconcile",
+            new ResolvePaymentReconciliationRequest(
+                "pay:duplicate-test",
+                PaymentStatus.PendingReconciliation));
+        Assert.Equal(HttpStatusCode.Conflict, duplicateResolution.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, invalidResolution.StatusCode);
+    }
+
+    [Fact]
+    public async Task Best_effort_cancel_confirms_payment_provider_cancellation()
+    {
+        using var rig = new SagaTestRig(PaymentSimulation.None);
+        var now = DateTimeOffset.UtcNow;
+        var orderId = Guid.NewGuid();
+        var sagaId = Guid.NewGuid();
+        var paymentKey = $"pay:{sagaId}";
+        var payment = new MessageEnvelope<ProcessPaymentPayload>(
+            Guid.NewGuid(),
+            sagaId,
+            now,
+            now.AddMinutes(1),
+            paymentKey,
+            0,
+            new ProcessPaymentPayload(orderId, 12.50m, "USD"));
+        using var processResponse = await rig.PaymentClient.PostAsJsonAsync(
+            "/payments/commands/process",
+            payment);
+        Assert.Equal(HttpStatusCode.OK, processResponse.StatusCode);
+
+        var cancel = new MessageEnvelope<CancelPaymentPayload>(
+            Guid.NewGuid(),
+            sagaId,
+            now,
+            now.AddMinutes(1),
+            $"cancel:{paymentKey}",
+            0,
+            new CancelPaymentPayload(
+                orderId,
+                paymentKey,
+                "Best-effort compensation",
+                IsBestEffort: true));
+        using var cancelResponse = await rig.PaymentClient.PostAsJsonAsync(
+            "/payments/commands/cancel",
+            cancel);
+        var result = await cancelResponse.Content.ReadFromJsonAsync<PaymentCancelledEvent>();
+
+        Assert.Equal(HttpStatusCode.OK, cancelResponse.StatusCode);
+        Assert.True(result!.Succeeded);
+        Assert.Equal(PaymentStatus.Cancelled, Assert.Single(await rig.GetPaymentsAsync()).Status);
+    }
+
+    [Fact]
+    public async Task Watchdog_recovers_saga_after_initial_reserve_command_is_lost()
+    {
+        using var rig = new SagaTestRig(
+            PaymentSimulation.None,
+            maxRetries: 1,
+            dropInitialInventoryReserve: true);
+        var donut = await rig.GetDonutAsync();
+        var accepted = await rig.SubmitOrderAsync(donut);
+
+        await Task.Delay(TimeSpan.FromSeconds(5.2));
+        using var watchdogResponse = await rig.OrderClient.PostAsync(
+            "/orders/watchdog/run",
+            content: null);
+        Assert.Equal(HttpStatusCode.OK, watchdogResponse.StatusCode);
+        var watchdogResult = await watchdogResponse.Content
+            .ReadFromJsonAsync<WatchdogSweepResponse>();
+        Assert.Equal(1, watchdogResult!.AffectedSagas);
+
+        var recovered = await rig.WaitForOrderAsync(accepted.OrderId, SagaState.Completed);
+        Assert.Contains(recovered.AuditTrail, entry =>
+            entry.EventType == "WatchdogRetryScheduled");
     }
 
     [Fact]
@@ -173,6 +364,8 @@ internal enum PaymentSimulation
 internal sealed class SagaTestRig : IDisposable
 {
     private readonly string _databaseDirectory;
+    private readonly ILoggerFactory _loggerFactory;
+    private readonly InMemoryEventTransport _transport;
     private readonly InventoryApplicationFactory _inventoryFactory;
     private readonly PaymentApplicationFactory _paymentFactory;
     private readonly OrderApplicationFactory _orderFactory;
@@ -180,15 +373,21 @@ internal sealed class SagaTestRig : IDisposable
     private readonly HttpClient _paymentClient;
     private readonly HttpClient _orderClient;
 
-    public int PaymentProcessAttempts { get; private set; }
-    public int InventoryReleaseAttempts { get; private set; }
+    public int PaymentProcessAttempts =>
+        _transport.GetPublishedCount(SagaRoutingKeys.PaymentProcess);
+
+    public int InventoryReleaseAttempts =>
+        _transport.GetPublishedCount(SagaRoutingKeys.InventoryRelease);
 
     public HttpClient InventoryClient => _inventoryClient;
+    public HttpClient PaymentClient => _paymentClient;
+    public HttpClient OrderClient => _orderClient;
 
     public SagaTestRig(
         PaymentSimulation paymentSimulation,
         int maxRetries = 0,
-        bool failInventoryRelease = false)
+        bool failInventoryRelease = false,
+        bool dropInitialInventoryReserve = false)
     {
         _databaseDirectory = Path.Combine(
             Path.GetTempPath(),
@@ -196,22 +395,37 @@ internal sealed class SagaTestRig : IDisposable
             Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_databaseDirectory);
 
+        _loggerFactory = LoggerFactory.Create(_ => { });
+        var dropReserve = dropInitialInventoryReserve;
+        _transport = new InMemoryEventTransport(
+            _loggerFactory.CreateLogger<InMemoryEventTransport>())
+        {
+            TransformBeforePublish = message =>
+            {
+                if (dropReserve && message.RoutingKey == SagaRoutingKeys.InventoryReserve)
+                {
+                    dropReserve = false;
+                    return message with { RoutingKey = "inventory.reserve.dropped" };
+                }
+
+                return TransformMessage(message, paymentSimulation, failInventoryRelease);
+            }
+        };
+
         _inventoryFactory = new InventoryApplicationFactory(
-            Path.Combine(_databaseDirectory, "inventory.db"));
+            Path.Combine(_databaseDirectory, "inventory.db"),
+            _transport);
         _paymentFactory = new PaymentApplicationFactory(
-            Path.Combine(_databaseDirectory, "payments.db"));
+            Path.Combine(_databaseDirectory, "payments.db"),
+            _transport,
+            maxRetries);
         _inventoryClient = _inventoryFactory.CreateClient();
         _paymentClient = _paymentFactory.CreateClient();
 
         _orderFactory = new OrderApplicationFactory(
             Path.Combine(_databaseDirectory, "orders.db"),
-            _inventoryFactory.Server,
-            _paymentFactory.Server,
-            paymentSimulation,
-            failInventoryRelease,
-            maxRetries,
-            incrementPaymentAttempts: () => PaymentProcessAttempts++,
-            incrementInventoryReleaseAttempts: () => InventoryReleaseAttempts++);
+            _transport,
+            maxRetries);
         _orderClient = _orderFactory.CreateClient();
     }
 
@@ -248,7 +462,57 @@ internal sealed class SagaTestRig : IDisposable
             StringComparer.OrdinalIgnoreCase);
     }
 
+    private static string ReadOutbox<TContext>(IServiceProvider services)
+        where TContext : DbContext
+    {
+        using var scope = services.CreateScope();
+        using var database = scope.ServiceProvider
+            .GetRequiredService<IDbContextFactory<TContext>>()
+            .CreateDbContext();
+        return string.Join(",", database.Set<OutboxMessageEntity>()
+            .AsNoTracking()
+            .Select(message => new
+            {
+                message.RoutingKey,
+                message.NextAttemptAt,
+                message.PublishedAt,
+                message.Attempts,
+                message.LastError
+            })
+            .AsEnumerable()
+            .Select(message =>
+                $"{message.RoutingKey}:{message.NextAttemptAt}:{message.PublishedAt}:{message.Attempts}:{message.LastError}"));
+    }
+
     public async Task<OrderSagaSnapshot> PlaceOrderAsync(DonutStockItem donut)
+    {
+        var accepted = await SubmitOrderAsync(donut);
+
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(15);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            var saga = await _orderClient.GetFromJsonAsync<OrderSagaSnapshot>(
+                $"/orders/{accepted.OrderId}");
+            Assert.NotNull(saga);
+            if (saga!.State is SagaState.Completed or SagaState.Cancelled or
+                SagaState.NeedsAttention or SagaState.Inconsistent)
+                return saga;
+
+            await Task.Delay(25);
+        }
+
+        throw new TimeoutException(
+            $"Saga {accepted.SagaId} did not reach a terminal or attention state. " +
+            $"Published reserve={_transport.GetPublishedCount(SagaRoutingKeys.InventoryReserve)}, " +
+            $"inventoryEvents={_transport.GetPublishedCount(SagaRoutingKeys.InventoryReserved) + _transport.GetPublishedCount(SagaRoutingKeys.InventoryReservationFailed)}, " +
+            $"payment={_transport.GetPublishedCount(SagaRoutingKeys.PaymentProcess)}. " +
+            $"OrderHosted={string.Join(",", _orderFactory.Services.GetServices<IHostedService>().Select(service => service.GetType().Name))}. " +
+            $"OrderOutbox={ReadOutbox<OrderDbContext>(_orderFactory.Services)}; " +
+            $"InventoryOutbox={ReadOutbox<InventoryDbContext>(_inventoryFactory.Services)}; " +
+            $"PaymentOutbox={ReadOutbox<PaymentDbContext>(_paymentFactory.Services)}");
+    }
+
+    public async Task<AcceptedOrder> SubmitOrderAsync(DonutStockItem donut)
     {
         var request = new CreateOrderRequest(
             donut.Price,
@@ -256,14 +520,31 @@ internal sealed class SagaTestRig : IDisposable
         using var response = await _orderClient.PostAsJsonAsync("/orders", request);
 
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
-        var saga = await response.Content.ReadFromJsonAsync<OrderSagaSnapshot>();
-        return Assert.IsType<OrderSagaSnapshot>(saga);
+        var accepted = await response.Content.ReadFromJsonAsync<AcceptedOrder>();
+        Assert.NotNull(accepted);
+        return accepted!;
     }
 
     public async Task<PaymentRecord[]> GetPaymentsAsync()
     {
         var payments = await _paymentClient.GetFromJsonAsync<PaymentRecord[]>("/payments");
         return payments ?? [];
+    }
+
+    public async Task<OrderSagaSnapshot> WaitForOrderAsync(Guid orderId, SagaState expectedState)
+    {
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(15);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            var saga = await _orderClient.GetFromJsonAsync<OrderSagaSnapshot>($"/orders/{orderId}");
+            Assert.NotNull(saga);
+            if (saga!.State == expectedState)
+                return saga;
+
+            await Task.Delay(25);
+        }
+
+        throw new TimeoutException($"Order {orderId} did not reach expected state {expectedState}.");
     }
 
     public void Dispose()
@@ -274,26 +555,63 @@ internal sealed class SagaTestRig : IDisposable
         _paymentFactory.Dispose();
         _inventoryClient.Dispose();
         _inventoryFactory.Dispose();
-
+        _loggerFactory.Dispose();
         SqliteConnection.ClearAllPools();
 
         if (Directory.Exists(_databaseDirectory))
             Directory.Delete(_databaseDirectory, recursive: true);
     }
+
+    private static BusMessage TransformMessage(
+        BusMessage message,
+        PaymentSimulation paymentSimulation,
+        bool failInventoryRelease)
+    {
+        if (message.RoutingKey == SagaRoutingKeys.PaymentProcess &&
+            paymentSimulation != PaymentSimulation.None)
+        {
+            var envelope = JsonNode.Parse(message.Body)!.AsObject();
+            var payload = envelope["payload"]!.AsObject();
+            payload["simulateFailure"] = paymentSimulation == PaymentSimulation.TransientFailure;
+            payload["simulateUnknownOutcome"] = paymentSimulation == PaymentSimulation.UnknownOutcome;
+            payload["simulatePermanentBusinessError"] = paymentSimulation == PaymentSimulation.PermanentFailure;
+            return message with { Body = envelope.ToJsonString() };
+        }
+
+        if (message.RoutingKey == SagaRoutingKeys.InventoryRelease && failInventoryRelease)
+        {
+            var envelope = JsonNode.Parse(message.Body)!;
+            var payload = envelope["payload"]!;
+            var failedRelease = new InventoryReleasedEvent(
+                Guid.Parse(payload["orderId"]!.GetValue<string>()),
+                Guid.Parse(envelope["sagaId"]!.GetValue<string>()),
+                Succeeded: false,
+                "Injected compensation failure for the end-to-end test.",
+                DateTimeOffset.UtcNow);
+            return message with
+            {
+                RoutingKey = SagaRoutingKeys.InventoryReleased,
+                Body = JsonSerializer.Serialize(failedRelease, new JsonSerializerOptions(JsonSerializerDefaults.Web))
+            };
+        }
+
+        return message;
+    }
 }
 
+internal sealed record AcceptedOrder(Guid OrderId, Guid SagaId);
+internal sealed record WatchdogSweepResponse(int AffectedSagas);
 internal sealed record OrderSagaSnapshot(
     Guid OrderId,
+    Guid SagaId,
     SagaState State,
     string? FailureReason,
     List<AuditEntrySnapshot> AuditTrail);
+internal sealed record AuditEntrySnapshot(string EventType, SagaState? StateAfter, string Details);
 
-internal sealed record AuditEntrySnapshot(
-    string EventType,
-    SagaState? StateAfter,
-    string Details);
-
-internal sealed class InventoryApplicationFactory(string databasePath)
+internal sealed class InventoryApplicationFactory(
+    string databasePath,
+    InMemoryEventTransport transport)
     : WebApplicationFactory<InventoryService.IntegrationTestMarker>
 {
     protected override void ConfigureWebHost(IWebHostBuilder builder)
@@ -306,16 +624,27 @@ internal sealed class InventoryApplicationFactory(string databasePath)
             services.RemoveAll<InventoryDbContext>();
             services.AddDbContextFactory<InventoryDbContext>(options =>
                 options.UseSqlite($"Data Source={databasePath}"));
+            services.RemoveAll<IEventTransport>();
+            services.AddSingleton<IEventTransport>(transport);
+            services.Configure<RabbitMqOptions>(options => options.OutboxPollIntervalMs = 10);
         });
     }
 }
 
-internal sealed class PaymentApplicationFactory(string databasePath)
+internal sealed class PaymentApplicationFactory(
+    string databasePath,
+    InMemoryEventTransport transport,
+    int maxRetries)
     : WebApplicationFactory<PaymentService.IntegrationTestMarker>
 {
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         builder.UseEnvironment("Testing");
+        builder.ConfigureAppConfiguration((_, configuration) =>
+            configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Saga:MaxRetries"] = maxRetries.ToString()
+            }));
         builder.ConfigureTestServices(services =>
         {
             services.RemoveAll<IDbContextFactory<PaymentDbContext>>();
@@ -323,19 +652,17 @@ internal sealed class PaymentApplicationFactory(string databasePath)
             services.RemoveAll<PaymentDbContext>();
             services.AddDbContextFactory<PaymentDbContext>(options =>
                 options.UseSqlite($"Data Source={databasePath}"));
+            services.RemoveAll<IEventTransport>();
+            services.AddSingleton<IEventTransport>(transport);
+            services.Configure<RabbitMqOptions>(options => options.OutboxPollIntervalMs = 10);
         });
     }
 }
 
 internal sealed class OrderApplicationFactory(
     string databasePath,
-    TestServer inventoryServer,
-    TestServer paymentServer,
-    PaymentSimulation paymentSimulation,
-    bool failInventoryRelease,
-    int maxRetries,
-    Action incrementPaymentAttempts,
-    Action incrementInventoryReleaseAttempts)
+    InMemoryEventTransport transport,
+    int maxRetries)
     : WebApplicationFactory<OrderService.IntegrationTestMarker>
 {
     protected override void ConfigureWebHost(IWebHostBuilder builder)
@@ -344,14 +671,12 @@ internal sealed class OrderApplicationFactory(
         builder.ConfigureAppConfiguration((_, configuration) =>
             configuration.AddInMemoryCollection(new Dictionary<string, string?>
             {
-                ["ServiceEndpoints:InventoryServiceUrl"] = "http://inventory.test",
-                ["ServiceEndpoints:PaymentServiceUrl"] = "http://payments.test",
                 ["Saga:MaxRetries"] = maxRetries.ToString(),
                 ["Saga:BaseDelayMs"] = "1",
                 ["Saga:MaxDelayMs"] = "1",
-                ["Saga:WatchdogIntervalSeconds"] = "3600"
+                ["Saga:WatchdogIntervalSeconds"] = "3600",
+                ["Saga:DefaultCommandTtlSeconds"] = "5"
             }));
-
         builder.ConfigureTestServices(services =>
         {
             services.RemoveAll<IDbContextFactory<OrderDbContext>>();
@@ -359,142 +684,9 @@ internal sealed class OrderApplicationFactory(
             services.RemoveAll<OrderDbContext>();
             services.AddDbContextFactory<OrderDbContext>(options =>
                 options.UseSqlite($"Data Source={databasePath}"));
-
-            services.RemoveAll<SagaOrchestrator>();
-            services.AddSingleton<HttpClient>(_ => new HttpClient(
-                new ServiceRoutingHandler(
-                    inventoryServer,
-                    paymentServer,
-                    paymentSimulation,
-                    failInventoryRelease,
-                    incrementPaymentAttempts,
-                    incrementInventoryReleaseAttempts),
-                disposeHandler: true));
-            services.AddTransient(serviceProvider => new SagaOrchestrator(
-                serviceProvider.GetRequiredService<OrderSagaEngine>(),
-                serviceProvider.GetRequiredService<HttpClient>(),
-                serviceProvider.GetRequiredService<IOptions<ServiceEndpointsOptions>>(),
-                serviceProvider.GetRequiredService<IOptions<SagaOptions>>(),
-                serviceProvider.GetRequiredService<ILogger<SagaOrchestrator>>()));
+            services.RemoveAll<IEventTransport>();
+            services.AddSingleton<IEventTransport>(transport);
+            services.Configure<RabbitMqOptions>(options => options.OutboxPollIntervalMs = 10);
         });
-    }
-}
-
-internal sealed class ServiceRoutingHandler : HttpMessageHandler
-{
-    private readonly HttpMessageInvoker _inventory;
-    private readonly HttpMessageInvoker _payments;
-    private readonly PaymentSimulation _paymentSimulation;
-    private readonly bool _failInventoryRelease;
-    private readonly Action _incrementPaymentAttempts;
-    private readonly Action _incrementInventoryReleaseAttempts;
-
-    public ServiceRoutingHandler(
-        TestServer inventoryServer,
-        TestServer paymentServer,
-        PaymentSimulation paymentSimulation,
-        bool failInventoryRelease,
-        Action incrementPaymentAttempts,
-        Action incrementInventoryReleaseAttempts)
-    {
-        _inventory = new HttpMessageInvoker(inventoryServer.CreateHandler());
-        _payments = new HttpMessageInvoker(paymentServer.CreateHandler());
-        _paymentSimulation = paymentSimulation;
-        _failInventoryRelease = failInventoryRelease;
-        _incrementPaymentAttempts = incrementPaymentAttempts;
-        _incrementInventoryReleaseAttempts = incrementInventoryReleaseAttempts;
-    }
-
-    protected override async Task<HttpResponseMessage> SendAsync(
-        HttpRequestMessage request,
-        CancellationToken cancellationToken)
-    {
-        var path = request.RequestUri?.AbsolutePath
-            ?? throw new InvalidOperationException("Downstream request has no URI.");
-
-        if (path == "/payments/commands/process")
-        {
-            _incrementPaymentAttempts();
-            await ApplyPaymentSimulationAsync(request, cancellationToken);
-            return await SendToServerAsync(request, _payments, "payments.test", cancellationToken);
-        }
-
-        if (path == "/inventory/commands/release")
-        {
-            _incrementInventoryReleaseAttempts();
-            if (_failInventoryRelease)
-                return await CreateFailedReleaseResponseAsync(request, cancellationToken);
-        }
-
-        if (request.RequestUri.Host == "inventory.test")
-            return await SendToServerAsync(request, _inventory, "inventory.test", cancellationToken);
-        if (request.RequestUri.Host == "payments.test")
-            return await SendToServerAsync(request, _payments, "payments.test", cancellationToken);
-
-        throw new InvalidOperationException($"Unexpected downstream host: {request.RequestUri.Host}");
-    }
-
-    protected override void Dispose(bool disposing)
-    {
-        if (disposing)
-        {
-            _inventory.Dispose();
-            _payments.Dispose();
-        }
-
-        base.Dispose(disposing);
-    }
-
-    private async Task ApplyPaymentSimulationAsync(
-        HttpRequestMessage request,
-        CancellationToken cancellationToken)
-    {
-        if (_paymentSimulation == PaymentSimulation.None)
-            return;
-
-        var body = await request.Content!.ReadAsStringAsync(cancellationToken);
-        var envelope = JsonNode.Parse(body)!.AsObject();
-        var payload = envelope["payload"]!.AsObject();
-        payload["simulateFailure"] = _paymentSimulation == PaymentSimulation.TransientFailure;
-        payload["simulateUnknownOutcome"] = _paymentSimulation == PaymentSimulation.UnknownOutcome;
-        payload["simulatePermanentBusinessError"] = _paymentSimulation == PaymentSimulation.PermanentFailure;
-
-        request.Content.Dispose();
-        request.Content = new StringContent(
-            envelope.ToJsonString(),
-            Encoding.UTF8,
-            "application/json");
-    }
-
-    private async Task<HttpResponseMessage> CreateFailedReleaseResponseAsync(
-        HttpRequestMessage request,
-        CancellationToken cancellationToken)
-    {
-        var body = await request.Content!.ReadAsStringAsync(cancellationToken);
-        var envelope = JsonNode.Parse(body)!;
-        var payload = envelope["payload"]!;
-        var failedRelease = new InventoryReleasedEvent(
-            Guid.Parse(payload["orderId"]!.GetValue<string>()),
-            Guid.Parse(envelope["sagaId"]!.GetValue<string>()),
-            Succeeded: false,
-            "Injected compensation failure for the end-to-end test.",
-            DateTimeOffset.UtcNow);
-
-        return new HttpResponseMessage(HttpStatusCode.OK)
-        {
-            Content = JsonContent.Create(failedRelease)
-        };
-    }
-
-    private static Task<HttpResponseMessage> SendToServerAsync(
-        HttpRequestMessage request,
-        HttpMessageInvoker server,
-        string host,
-        CancellationToken cancellationToken)
-    {
-        request.RequestUri = new Uri(
-            $"http://localhost{request.RequestUri!.PathAndQuery}");
-        request.Headers.Host = host;
-        return server.SendAsync(request, cancellationToken);
     }
 }

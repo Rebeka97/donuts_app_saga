@@ -1,3 +1,4 @@
+using BuildingBlocks;
 using Microsoft.EntityFrameworkCore;
 
 namespace InventoryService;
@@ -10,6 +11,7 @@ public sealed class InventoryDbContext(DbContextOptions<InventoryDbContext> opti
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        OutboxMessage.Configure(modelBuilder);
         modelBuilder.Entity<InventoryStockEntity>(entity =>
         {
             entity.HasKey(item => item.DonutId);

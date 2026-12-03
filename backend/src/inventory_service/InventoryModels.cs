@@ -74,7 +74,10 @@ public sealed class InventoryStore
         }
     }
 
-    public void PersistState()
+    public void PersistState(
+        string? routingKey = null,
+        object? eventPayload = null,
+        DateTimeOffset? nextAttemptAt = null)
     {
         using var database = _dbContextFactory.CreateDbContext();
         using var transaction = database.Database.BeginTransaction();
@@ -105,6 +108,12 @@ public sealed class InventoryStore
             entity.Status = result.Status;
             entity.Reason = result.Reason;
             entity.ErrorKind = result.ErrorKind;
+        }
+
+        if (routingKey is not null && eventPayload is not null)
+        {
+            database.Set<OutboxMessageEntity>().Add(
+                OutboxMessage.Create(routingKey, eventPayload, DateTimeOffset.UtcNow, nextAttemptAt));
         }
 
         database.SaveChanges();

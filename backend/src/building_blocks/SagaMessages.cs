@@ -1,5 +1,21 @@
 namespace BuildingBlocks;
 
+public static class SagaRoutingKeys
+{
+    public const string InventoryReserve = "inventory.reserve";
+    public const string InventoryReserved = "inventory.reserved";
+    public const string InventoryReservationFailed = "inventory.reserve.failed";
+    public const string InventoryRelease = "inventory.release";
+    public const string InventoryReleased = "inventory.released";
+    public const string PaymentProcess = "payment.process";
+    public const string PaymentCompleted = "payment.completed";
+    public const string PaymentFailed = "payment.failed";
+    public const string PaymentCancel = "payment.cancel";
+    public const string PaymentCancelled = "payment.cancelled";
+    public const string SagaNeedsAttention = "saga.needs-attention";
+    public const string SagaInconsistent = "saga.inconsistent";
+}
+
 public sealed record MessageEnvelope<TPayload>(
     Guid MessageId,
     Guid SagaId,

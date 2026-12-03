@@ -1,0 +1,53 @@
+@orderUrl = http://localhost:5101
+@inventoryUrl = http://localhost:5102
+@paymentUrl = http://localhost:5103
+
+### Check OrderService
+GET {{orderUrl}}/health
+
+### Read catalog and use one donutId in the order request
+GET {{inventoryUrl}}/donuts
+
+### Submit an order; expect 202 and poll its Location URL
+POST {{orderUrl}}/orders
+Content-Type: application/json
+
+{
+  "totalAmount": 5.99,
+  "items": [
+    {
+      "donutId": "11111111-1111-1111-1111-111111111101",
+      "name": "Blood Orange Blaze",
+      "quantity": 1,
+      "unitPrice": 5.99
+    }
+  ]
+}
+
+### List orders
+GET {{orderUrl}}/orders
+
+### Operator queue: manual review
+GET {{orderUrl}}/orders/operations/attention
+
+### Operator queue: inconsistent terminal events
+GET {{orderUrl}}/orders/operations/inconsistent
+
+### Operator incidents; add ?includeResolved=true to include cleared incidents
+GET {{orderUrl}}/orders/operations/incidents
+
+### List payment records
+GET {{paymentUrl}}/payments
+
+### Inquire about a payment by its idempotency key
+GET {{paymentUrl}}/payments/pay:replace-with-saga-id
+
+### Resolve an unknown payment result after checking the provider
+POST {{paymentUrl}}/payments/reconcile
+Content-Type: application/json
+
+{
+  "idempotencyKey": "pay:replace-with-saga-id",
+  "finalStatus": 0,
+  "note": "Provider status inquiry confirmed success."
+}

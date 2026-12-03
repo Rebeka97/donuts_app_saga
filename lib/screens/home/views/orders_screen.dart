@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:donuts_app/components/max_width_content.dart';
@@ -26,19 +27,34 @@ class _OrdersScreenState extends State<OrdersScreen> {
   late final http.Client _client;
   late final bool _ownsClient;
   late Future<List<_SagaOrder>> _orders;
+  late final Timer _refreshTimer;
+  bool _isRefreshing = true;
+  String _statusFilter = 'All';
 
   @override
   void initState() {
     super.initState();
     _ownsClient = widget.client == null;
     _client = widget.client ?? http.Client();
-    _orders = _fetchOrders();
+    _orders = _fetchAndCache();
+    _refreshTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+      if (!_isRefreshing) _reload();
+    });
   }
 
   @override
   void dispose() {
+    _refreshTimer.cancel();
     if (_ownsClient) _client.close();
     super.dispose();
+  }
+
+  Future<List<_SagaOrder>> _fetchAndCache() async {
+    try {
+      return await _fetchOrders();
+    } finally {
+      _isRefreshing = false;
+    }
   }
 
   Future<List<_SagaOrder>> _fetchOrders() async {
@@ -60,7 +76,11 @@ class _OrdersScreenState extends State<OrdersScreen> {
   }
 
   void _reload() {
-    setState(() => _orders = _fetchOrders());
+    if (_isRefreshing) return;
+    setState(() {
+      _isRefreshing = true;
+      _orders = _fetchAndCache();
+    });
   }
 
   @override
@@ -81,12 +101,27 @@ class _OrdersScreenState extends State<OrdersScreen> {
             onPressed: _reload,
             icon: const Icon(Icons.refresh),
           ),
+          PopupMenuButton<String>(
+            tooltip: 'Operator view',
+            initialValue: _statusFilter,
+            onSelected: (filter) => setState(() => _statusFilter = filter),
+            itemBuilder: (context) => const [
+              PopupMenuItem(value: 'All', child: Text('All orders')),
+              PopupMenuItem(
+                value: 'NeedsAttention',
+                child: Text('Needs attention'),
+              ),
+              PopupMenuItem(value: 'Inconsistent', child: Text('Inconsistent')),
+            ],
+            icon: const Icon(Icons.admin_panel_settings_outlined),
+          ),
         ],
       ),
       body: FutureBuilder<List<_SagaOrder>>(
         future: _orders,
         builder: (context, snapshot) {
-          if (snapshot.connectionState == ConnectionState.waiting) {
+          if (snapshot.connectionState == ConnectionState.waiting &&
+              !snapshot.hasData) {
             return const Center(child: CircularProgressIndicator());
           }
 
@@ -118,11 +153,16 @@ class _OrdersScreenState extends State<OrdersScreen> {
             );
           }
 
-          final orders = snapshot.data ?? const [];
+          final allOrders = snapshot.data ?? const [];
+          final orders = _statusFilter == 'All'
+              ? allOrders
+              : allOrders
+                    .where((order) => order.status == _statusFilter)
+                    .toList();
           if (orders.isEmpty) {
             return const Center(
               child: Text(
-                'No orders yet.',
+                'No matching orders.',
                 style: TextStyle(color: AppColors.mutedText),
               ),
             );

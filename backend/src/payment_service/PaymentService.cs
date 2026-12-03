@@ -22,7 +22,8 @@ public sealed record PaymentRecord(
     PaymentStatus Status,
     ErrorKind? ErrorKind,
     string? FailureReason,
-    DateTimeOffset ProcessedAt)
+    DateTimeOffset ProcessedAt,
+    int RetryCount = 0)
 {
     public PaymentStatus Status { get; set; } = Status;
 }
@@ -55,13 +56,19 @@ public sealed class PaymentStore
                 entity.Status,
                 entity.ErrorKind,
                 entity.FailureReason,
-                entity.ProcessedAt);
+                entity.ProcessedAt,
+                entity.RetryCount);
         }
     }
 
-    public void Save(PaymentRecord record)
+    public void Save(
+        PaymentRecord record,
+        string? routingKey = null,
+        object? message = null,
+        DateTimeOffset? nextAttemptAt = null)
     {
         using var database = _dbContextFactory.CreateDbContext();
+        using var transaction = database.Database.BeginTransaction();
         var entity = database.Payments.SingleOrDefault(
             payment => payment.IdempotencyKey == record.IdempotencyKey);
 
@@ -83,8 +90,29 @@ public sealed class PaymentStore
         entity.ErrorKind = record.ErrorKind;
         entity.FailureReason = record.FailureReason;
         entity.ProcessedAt = record.ProcessedAt;
+        entity.RetryCount = record.RetryCount;
+        if (routingKey is not null && message is not null)
+        {
+            database.Set<OutboxMessageEntity>().Add(
+                OutboxMessage.Create(routingKey, message, record.ProcessedAt, nextAttemptAt));
+        }
 
         database.SaveChanges();
+        transaction.Commit();
         ByIdempotencyKey[record.IdempotencyKey] = record;
+    }
+
+    public void Enqueue(
+        string routingKey,
+        object message,
+        DateTimeOffset now,
+        DateTimeOffset? nextAttemptAt = null)
+    {
+        using var database = _dbContextFactory.CreateDbContext();
+        using var transaction = database.Database.BeginTransaction();
+        database.Set<OutboxMessageEntity>().Add(
+            OutboxMessage.Create(routingKey, message, now, nextAttemptAt));
+        database.SaveChanges();
+        transaction.Commit();
     }
 }

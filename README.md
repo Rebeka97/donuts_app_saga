@@ -22,12 +22,12 @@ Welcome to the Donut Delivery repository! This is a modern mobile/web applicatio
 <br>
 - <b>Phase 2 (Completed):</b> Core app structure and authentication UI.
 <br>
-- <b>Phase 3 (In Progress / Upcoming):</b>Shopping cart management, order placement, and checkout flow.
+- <b>Phase 3 (In Progress):</b> Shopping cart, checkout, and asynchronous order tracking through a multi-service Saga.
 
 <h2>Tech Stack & Backend</h2>
 - Framework: Flutter (Dart)
 <br>
-- Backend & Services: .NET authentication and order saga services are available for local development; Flutter integration is still in progress.
+- Backend & Services: ASP.NET Core Order, Inventory, and Payment services communicate asynchronously through RabbitMQ and persist service-owned state in SQLite.
 <br>
 - Design & Assets: Custom UI/UX graphics, Figma-inspired styling
 <br>
@@ -35,5 +35,6 @@ Welcome to the Donut Delivery repository! This is a modern mobile/web applicatio
 
 <h2>Backend status</h2>
 Firebase has been removed. The Flutter app's authentication and catalog
-integration is still in progress. Local backend setup, service ports, and demo
-authentication credentials are documented in [backend/README.md](./backend/README.md).
+integration is in progress. Local backend setup, RabbitMQ startup, payment
+provider test-mode configuration, service ports, and demo authentication
+credentials are documented in [backend/README.md](./backend/README.md).

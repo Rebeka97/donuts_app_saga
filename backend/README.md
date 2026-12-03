@@ -4,6 +4,7 @@ The runnable saga services are in `backend/src`. Start each service in a
 separate terminal from the repository root:
 
 ```powershell
+docker compose -f backend/docker-compose.yml up -d
 dotnet run --project backend/src/inventory_service/InventoryService.csproj -- --urls http://localhost:5102
 dotnet run --project backend/src/payment_service/PaymentService.csproj -- --urls http://localhost:5103
 dotnet run --project backend/src/order_service/OrderService.csproj -- --urls http://localhost:5101
@@ -30,6 +31,49 @@ InventoryService persists its catalog, available/reserved quantities, and
 processed-command idempotency results. PaymentService persists payment records
 and their idempotency keys, including status changes made by cancellation or
 reconciliation endpoints.
+
+The services communicate through RabbitMQ using transactional SQLite outboxes
+and inbox deduplication. Start RabbitMQ before the three saga services. Each
+service has its own `Saga` and `RabbitMq` configuration in `appsettings.json`;
+retry count, exponential backoff limits, maximum saga lifetime, command TTL,
+watchdog interval, and payment reconciliation interval are configurable there.
+
+PaymentService defaults to a deterministic local fake provider. To exercise
+Stripe test mode, set the following PowerShell environment variables before
+starting PaymentService:
+
+```powershell
+$env:PaymentProvider__Type = "Stripe"
+$env:PaymentProvider__Stripe__SecretKey = "sk_test_your_test_secret"
+dotnet run --project backend/src/payment_service/PaymentService.csproj -- --urls http://localhost:5103
+```
+
+Only a Stripe **test-mode** secret should be used, supplied through the
+environment rather than committed to source control. The provider creates and
+confirms PaymentIntents with an idempotency key, supports status inquiry and
+best-effort cancellation, and uses HTTP retry/circuit-breaker resilience.
+Unknown outcomes remain pending until the reconciliation worker confirms a
+final provider status. This sample does not move real funds or represent a
+production-ready payment integration.
+
+Useful operations endpoints:
+
+- `GET http://localhost:5101/orders/operations/attention`
+- `GET http://localhost:5101/orders/operations/inconsistent`
+- `GET http://localhost:5101/orders/operations/incidents`
+- `GET http://localhost:5101/orders/{orderId}/retries`
+- `GET http://localhost:5103/payments/{idempotencyKey}`
+- `POST http://localhost:5103/payments/reconcile` for a manual provider-status
+  resolution in this local demo.
+
+Order history refreshes periodically while the Flutter screen is open and
+provides filters for `NeedsAttention` and `Inconsistent` sagas.
+
+Run the end-to-end scenarios from the repository root:
+
+```powershell
+dotnet test tests/donut_saga_tests/DonutSaga.Tests.csproj -p:BaseOutputPath=.temp-e2e-build\
+```
 
 AuthService creates a demo account on first startup if it does not already
 exist:

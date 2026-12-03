@@ -27,12 +27,16 @@ public sealed class InventoryEngine
         // RQ-5: Command TTL check
         if (envelope.IsExpired(now))
         {
-            return new InventoryReservationFailedEvent(
+            var expired = new InventoryReservationFailedEvent(
                 envelope.Payload.OrderId,
                 envelope.SagaId,
                 "ReserveInventoryCommand expired before execution (TTL exceeded).",
                 ErrorKind.Transient,
                 now);
+            PersistChanges(
+                routingKey: SagaRoutingKeys.InventoryReservationFailed,
+                eventPayload: expired);
+            return expired;
         }
 
         // RQ-6: Idempotency check
@@ -74,14 +78,18 @@ public sealed class InventoryEngine
                         "Rejected",
                         $"Unknown donut {reqItem.DonutId}.",
                         ErrorKind.PermanentBusinessError);
-                    PersistChanges(envelope.IdempotencyKey, fail);
-
-                    return new InventoryReservationFailedEvent(
+                    var failedEvent = new InventoryReservationFailedEvent(
                         envelope.Payload.OrderId,
                         envelope.SagaId,
                         fail.Reason!,
                         ErrorKind.PermanentBusinessError,
                         now);
+                    PersistChanges(
+                        envelope.IdempotencyKey,
+                        fail,
+                        routingKey: SagaRoutingKeys.InventoryReservationFailed,
+                        eventPayload: failedEvent);
+                    return failedEvent;
                 }
 
                 if (stock.SimulatePermanentFailure)
@@ -91,14 +99,18 @@ public sealed class InventoryEngine
                         "Rejected",
                         $"Permanent business rule violation on donut '{stock.Name}'.",
                         ErrorKind.PermanentBusinessError);
-                    PersistChanges(envelope.IdempotencyKey, fail);
-
-                    return new InventoryReservationFailedEvent(
+                    var failedEvent = new InventoryReservationFailedEvent(
                         envelope.Payload.OrderId,
                         envelope.SagaId,
                         fail.Reason!,
                         ErrorKind.PermanentBusinessError,
                         now);
+                    PersistChanges(
+                        envelope.IdempotencyKey,
+                        fail,
+                        routingKey: SagaRoutingKeys.InventoryReservationFailed,
+                        eventPayload: failedEvent);
+                    return failedEvent;
                 }
 
                 if (stock.SimulateTransientFailure)
@@ -108,12 +120,36 @@ public sealed class InventoryEngine
                         _options.BaseDelayMs,
                         _options.MaxDelayMs);
 
-                    return new InventoryReservationFailedEvent(
+                    var retryCommand = envelope with
+                    {
+                        MessageId = Guid.NewGuid(),
+                        CreatedAt = now,
+                        ExpiresAt = now.AddSeconds(Math.Max(5, _options.DefaultCommandTtlSeconds)),
+                        RetryCount = envelope.RetryCount + 1
+                    };
+                    var failedEvent = new InventoryReservationFailedEvent(
                         envelope.Payload.OrderId,
                         envelope.SagaId,
                         $"Transient stock lock/DB error on '{stock.Name}' (suggested backoff: {backoff.TotalMilliseconds:F0}ms).",
                         ErrorKind.Transient,
                         now);
+                    if (envelope.RetryCount < _options.MaxRetries)
+                    {
+                        _store.PersistState(
+                            SagaRoutingKeys.InventoryReserve,
+                            retryCommand,
+                            now.Add(backoff));
+                    }
+                    else
+                    {
+                        PersistChanges(
+                            envelope.IdempotencyKey,
+                            new StockMutationResult(false, "Rejected", failedEvent.Reason, ErrorKind.Transient),
+                            routingKey: SagaRoutingKeys.InventoryReservationFailed,
+                            eventPayload: failedEvent);
+                    }
+
+                    return failedEvent;
                 }
 
                 if (reqItem.Quantity <= 0 || stock.AvailableQuantity < reqItem.Quantity)
@@ -123,14 +159,18 @@ public sealed class InventoryEngine
                         "Rejected",
                         $"Insufficient stock for '{stock.Name}': requested {reqItem.Quantity}, available {stock.AvailableQuantity}.",
                         ErrorKind.PermanentBusinessError);
-                    PersistChanges(envelope.IdempotencyKey, fail);
-
-                    return new InventoryReservationFailedEvent(
+                    var failedEvent = new InventoryReservationFailedEvent(
                         envelope.Payload.OrderId,
                         envelope.SagaId,
                         fail.Reason!,
                         ErrorKind.PermanentBusinessError,
                         now);
+                    PersistChanges(
+                        envelope.IdempotencyKey,
+                        fail,
+                        routingKey: SagaRoutingKeys.InventoryReservationFailed,
+                        eventPayload: failedEvent);
+                    return failedEvent;
                 }
             }
 
@@ -143,15 +183,17 @@ public sealed class InventoryEngine
             }
 
             var success = new StockMutationResult(true, "Reserved");
-            PersistChanges(
-                envelope.IdempotencyKey,
-                success,
-                () => RestoreStock(previousStock));
-
-            return new InventoryReservedEvent(
+            var reservedEvent = new InventoryReservedEvent(
                 envelope.Payload.OrderId,
                 envelope.SagaId,
                 now);
+            PersistChanges(
+                envelope.IdempotencyKey,
+                success,
+                () => RestoreStock(previousStock),
+                SagaRoutingKeys.InventoryReserved,
+                reservedEvent);
+            return reservedEvent;
         }
     }
 
@@ -159,6 +201,20 @@ public sealed class InventoryEngine
     {
         ArgumentNullException.ThrowIfNull(envelope);
         var now = _timeProvider.GetUtcNow();
+
+        if (envelope.IsExpired(now))
+        {
+            var expired = new InventoryReleasedEvent(
+                envelope.Payload.OrderId,
+                envelope.SagaId,
+                Succeeded: false,
+                "ReleaseInventoryCommand expired before execution (TTL exceeded).",
+                now);
+            PersistChanges(
+                routingKey: SagaRoutingKeys.InventoryReleased,
+                eventPayload: expired);
+            return expired;
+        }
 
         // RQ-6: Idempotency check for compensation
         if (!string.IsNullOrWhiteSpace(envelope.IdempotencyKey) &&
@@ -197,17 +253,19 @@ public sealed class InventoryEngine
             }
 
             var ok = new StockMutationResult(true, "Released", envelope.Payload.Reason);
-            PersistChanges(
-                envelope.IdempotencyKey,
-                ok,
-                () => RestoreStock(previousStock));
-
-            return new InventoryReleasedEvent(
+            var releasedEvent = new InventoryReleasedEvent(
                 envelope.Payload.OrderId,
                 envelope.SagaId,
                 true,
                 $"Released reserved stock. Reason: {envelope.Payload.Reason}",
                 now);
+            PersistChanges(
+                envelope.IdempotencyKey,
+                ok,
+                () => RestoreStock(previousStock),
+                SagaRoutingKeys.InventoryReleased,
+                releasedEvent);
+            return releasedEvent;
         }
     }
 
@@ -262,7 +320,10 @@ public sealed class InventoryEngine
     private void PersistChanges(
         string? key = null,
         StockMutationResult? result = null,
-        Action? rollback = null)
+        Action? rollback = null,
+        string? routingKey = null,
+        object? eventPayload = null,
+        DateTimeOffset? nextAttemptAt = null)
     {
         StockMutationResult? previousResult = null;
         var hasPreviousResult = false;
@@ -278,7 +339,7 @@ public sealed class InventoryEngine
 
         try
         {
-            _store.PersistState();
+            _store.PersistState(routingKey, eventPayload, nextAttemptAt);
         }
         catch
         {

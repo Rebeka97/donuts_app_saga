@@ -1,3 +1,4 @@
+using BuildingBlocks;
 using Microsoft.EntityFrameworkCore;
 
 namespace PaymentService;
@@ -9,6 +10,7 @@ public sealed class PaymentDbContext(DbContextOptions<PaymentDbContext> options)
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        OutboxMessage.Configure(modelBuilder);
         modelBuilder.Entity<PaymentRecordEntity>(entity =>
         {
             entity.HasKey(payment => payment.IdempotencyKey);
@@ -19,6 +21,7 @@ public sealed class PaymentDbContext(DbContextOptions<PaymentDbContext> options)
             entity.Property(payment => payment.Status).HasConversion<int>();
             entity.Property(payment => payment.ErrorKind).HasConversion<int?>();
             entity.Property(payment => payment.FailureReason);
+            entity.Property(payment => payment.RetryCount);
         });
     }
 }
@@ -35,4 +38,5 @@ public sealed class PaymentRecordEntity
     public BuildingBlocks.ErrorKind? ErrorKind { get; set; }
     public string? FailureReason { get; set; }
     public DateTimeOffset ProcessedAt { get; set; }
+    public int RetryCount { get; set; }
 }

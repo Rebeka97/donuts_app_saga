@@ -7,6 +7,53 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  testWidgets('filters operator states and periodically refreshes orders', (
+    WidgetTester tester,
+  ) async {
+    var requestCount = 0;
+    final client = MockClient((request) async {
+      requestCount++;
+      return http.Response(
+        jsonEncode([
+          {
+            'orderId': 'completed-order',
+            'totalAmount': 6.99,
+            'state': 3,
+            'createdAt': '2026-12-02T11:36:38Z',
+            'items': [],
+            'auditTrail': [],
+          },
+          {
+            'orderId': 'attention-order',
+            'totalAmount': 12.5,
+            'state': 6,
+            'createdAt': '2026-12-02T11:40:00Z',
+            'items': [],
+            'auditTrail': [],
+          },
+        ]),
+        200,
+        headers: {'content-type': 'application/json'},
+      );
+    });
+    addTearDown(client.close);
+
+    await tester.pumpWidget(MaterialApp(home: OrdersScreen(client: client)));
+    await tester.pumpAndSettle();
+    expect(requestCount, 1);
+
+    await tester.tap(find.byTooltip('Operator view'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Needs attention'));
+    await tester.pumpAndSettle();
+    expect(find.text('attention-order'), findsOneWidget);
+    expect(find.text('completed-order'), findsNothing);
+
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    expect(requestCount, greaterThan(1));
+  });
+
   testWidgets('shows saga states, failure reasons, and audit entries', (
     WidgetTester tester,
   ) async {

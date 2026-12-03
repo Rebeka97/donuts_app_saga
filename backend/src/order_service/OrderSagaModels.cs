@@ -44,6 +44,17 @@ public sealed record ResolveAttentionRequest(
     SagaState TargetState,
     string OperatorNote);
 
+public sealed record OperatorIncidentResponse(
+    Guid IncidentId,
+    Guid OrderId,
+    Guid SagaId,
+    string IncidentType,
+    string Details,
+    DateTimeOffset CreatedAt,
+    bool IsResolved,
+    string? ResolutionNote,
+    DateTimeOffset? ResolvedAt);
+
 public sealed class OrderSagaStore
 {
     private readonly IDbContextFactory<OrderDbContext> _dbContextFactory;
@@ -71,16 +82,33 @@ public sealed class OrderSagaStore
         }
     }
 
-    public void Add(OrderSagaRecord saga)
+    public void Add(OrderSagaRecord saga, params OutboxMessageEntity[] outboxMessages)
     {
-        Save(saga);
+        Save(saga, outboxMessages);
         SagasByOrderId[saga.OrderId] = saga;
         OrderIdBySagaId[saga.SagaId] = saga.OrderId;
     }
 
-    public void Save(OrderSagaRecord saga)
+    public void Save(OrderSagaRecord saga, params OutboxMessageEntity[] outboxMessages)
+    {
+        Persist(saga, null, outboxMessages);
+    }
+
+    public void SaveWithIncident(
+        OrderSagaRecord saga,
+        OperatorIncidentEntity incident,
+        params OutboxMessageEntity[] outboxMessages)
+    {
+        Persist(saga, incident, outboxMessages);
+    }
+
+    private void Persist(
+        OrderSagaRecord saga,
+        OperatorIncidentEntity? incident,
+        OutboxMessageEntity[] outboxMessages)
     {
         using var database = _dbContextFactory.CreateDbContext();
+        using var transaction = database.Database.BeginTransaction();
         var storedOrder = database.Orders
             .Include(order => order.Items)
             .Include(order => order.AuditTrail)
@@ -100,6 +128,52 @@ public sealed class OrderSagaStore
         }
 
         CopyToEntity(saga, storedOrder);
+        if (outboxMessages.Length > 0)
+            database.Set<OutboxMessageEntity>().AddRange(outboxMessages);
+        if (incident is not null)
+            database.OperatorIncidents.Add(incident);
+        database.SaveChanges();
+        transaction.Commit();
+        SagasByOrderId[saga.OrderId] = saga;
+        OrderIdBySagaId[saga.SagaId] = saga.OrderId;
+    }
+
+    public IReadOnlyList<OperatorIncidentResponse> GetOperatorIncidents(bool includeResolved)
+    {
+        using var database = _dbContextFactory.CreateDbContext();
+        var incidents = database.OperatorIncidents.AsNoTracking();
+        if (!includeResolved)
+            incidents = incidents.Where(incident => !incident.IsResolved);
+
+        return incidents
+            .AsEnumerable()
+            .OrderByDescending(incident => incident.CreatedAt)
+            .Select(incident => new OperatorIncidentResponse(
+                incident.IncidentId,
+                incident.OrderId,
+                incident.SagaId,
+                incident.IncidentType,
+                incident.Details,
+                incident.CreatedAt,
+                incident.IsResolved,
+                incident.ResolutionNote,
+                incident.ResolvedAt))
+            .ToList();
+    }
+
+    public void ResolveIncidents(Guid sagaId, string note, DateTimeOffset resolvedAt)
+    {
+        using var database = _dbContextFactory.CreateDbContext();
+        var incidents = database.OperatorIncidents
+            .Where(incident => incident.SagaId == sagaId && !incident.IsResolved)
+            .ToList();
+        foreach (var incident in incidents)
+        {
+            incident.IsResolved = true;
+            incident.ResolutionNote = note;
+            incident.ResolvedAt = resolvedAt;
+        }
+
         database.SaveChanges();
     }
 

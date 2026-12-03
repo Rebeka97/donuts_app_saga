@@ -9,11 +9,15 @@ var connectionString = builder.Configuration.GetConnectionString("Inventory")
     ?? $"Data Source={databasePath}";
 
 builder.Services.Configure<SagaOptions>(builder.Configuration.GetSection(SagaOptions.SectionName));
+builder.Services.Configure<RabbitMqOptions>(builder.Configuration.GetSection(RabbitMqOptions.SectionName));
 builder.Services.AddDbContextFactory<InventoryDbContext>(options =>
     options.UseSqlite(connectionString));
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<InventoryStore>();
 builder.Services.AddSingleton<InventoryEngine>();
+builder.Services.AddSingleton<IEventTransport, RabbitMqEventTransport>();
+builder.Services.AddHostedService<OutboxDispatcher<InventoryDbContext>>();
+builder.Services.AddHostedService<InventoryMessageConsumer>();
 
 builder.Services.AddCors(options =>
 {
@@ -32,6 +36,7 @@ await using (var database = await inventoryDbFactory.CreateDbContextAsync())
 {
     await database.Database.EnsureCreatedAsync();
 }
+await OutboxMessage.EnsureStorageAsync(inventoryDbFactory);
 app.Services.GetRequiredService<InventoryStore>();
 
 app.UseCors();

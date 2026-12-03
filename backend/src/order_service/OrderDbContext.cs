@@ -9,13 +9,17 @@ public sealed class OrderDbContext(DbContextOptions<OrderDbContext> options)
     public DbSet<OrderSagaEntity> Orders => Set<OrderSagaEntity>();
     public DbSet<OrderItemEntity> OrderItems => Set<OrderItemEntity>();
     public DbSet<OrderAuditEntryEntity> AuditTrail => Set<OrderAuditEntryEntity>();
+    public DbSet<OperatorIncidentEntity> OperatorIncidents => Set<OperatorIncidentEntity>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        OutboxMessage.Configure(modelBuilder);
         modelBuilder.Entity<OrderSagaEntity>(entity =>
         {
             entity.HasKey(order => order.OrderId);
             entity.HasIndex(order => order.SagaId).IsUnique();
+            entity.HasIndex(order => order.StepTimeoutAt);
+            entity.HasIndex(order => order.State);
             entity.Property(order => order.State).HasConversion<int>();
             entity.Property(order => order.TotalAmount).HasPrecision(18, 2);
             entity.HasMany(order => order.Items)
@@ -41,6 +45,16 @@ public sealed class OrderDbContext(DbContextOptions<OrderDbContext> options)
             entity.Property(entry => entry.EventType).HasMaxLength(200).IsRequired();
             entity.Property(entry => entry.StateAfter).HasConversion<int?>();
             entity.Property(entry => entry.Details).IsRequired();
+        });
+
+        modelBuilder.Entity<OperatorIncidentEntity>(entity =>
+        {
+            entity.HasKey(incident => incident.IncidentId);
+            entity.HasIndex(incident => new { incident.IsResolved, incident.CreatedAt });
+            entity.HasIndex(incident => incident.SagaId);
+            entity.Property(incident => incident.IncidentType).HasMaxLength(100).IsRequired();
+            entity.Property(incident => incident.Details).IsRequired();
+            entity.Property(incident => incident.ResolutionNote);
         });
     }
 }
@@ -82,4 +96,17 @@ public sealed class OrderAuditEntryEntity
     public string EventType { get; set; } = string.Empty;
     public SagaState? StateAfter { get; set; }
     public string Details { get; set; } = string.Empty;
+}
+
+public sealed class OperatorIncidentEntity
+{
+    public Guid IncidentId { get; set; }
+    public Guid OrderId { get; set; }
+    public Guid SagaId { get; set; }
+    public string IncidentType { get; set; } = string.Empty;
+    public string Details { get; set; } = string.Empty;
+    public DateTimeOffset CreatedAt { get; set; }
+    public bool IsResolved { get; set; }
+    public string? ResolutionNote { get; set; }
+    public DateTimeOffset? ResolvedAt { get; set; }
 }

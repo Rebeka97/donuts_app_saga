@@ -1,5 +1,6 @@
 using BuildingBlocks;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using OrderService;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -10,13 +11,16 @@ var connectionString = builder.Configuration.GetConnectionString("Orders")
 
 builder.Services.Configure<SagaOptions>(builder.Configuration.GetSection(SagaOptions.SectionName));
 builder.Services.Configure<ServiceEndpointsOptions>(builder.Configuration.GetSection(ServiceEndpointsOptions.SectionName));
+builder.Services.Configure<RabbitMqOptions>(builder.Configuration.GetSection(RabbitMqOptions.SectionName));
 builder.Services.AddDbContextFactory<OrderDbContext>(options =>
     options.UseSqlite(connectionString));
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<OrderSagaStore>();
 builder.Services.AddSingleton<OrderSagaEngine>();
-builder.Services.AddHttpClient<SagaOrchestrator>();
+builder.Services.AddSingleton<IEventTransport, RabbitMqEventTransport>();
 builder.Services.AddHostedService<OrderWatchdogWorker>();
+builder.Services.AddHostedService<OutboxDispatcher<OrderDbContext>>();
+builder.Services.AddHostedService<OrderMessageConsumer>();
 
 builder.Services.AddCors(options =>
 {
@@ -35,20 +39,55 @@ await using (var scope = app.Services.CreateAsyncScope())
     var database = scope.ServiceProvider.GetRequiredService<OrderDbContext>();
     await database.Database.EnsureCreatedAsync();
 }
+var orderDbFactory = app.Services.GetRequiredService<IDbContextFactory<OrderDbContext>>();
+await OutboxMessage.EnsureStorageAsync(orderDbFactory);
+await using (var database = await orderDbFactory.CreateDbContextAsync())
+{
+    await database.Database.ExecuteSqlRawAsync(
+        """
+        CREATE TABLE IF NOT EXISTS "OperatorIncidents" (
+            "IncidentId" TEXT NOT NULL CONSTRAINT "PK_OperatorIncidents" PRIMARY KEY,
+            "OrderId" TEXT NOT NULL,
+            "SagaId" TEXT NOT NULL,
+            "IncidentType" TEXT NOT NULL,
+            "Details" TEXT NOT NULL,
+            "CreatedAt" TEXT NOT NULL,
+            "IsResolved" INTEGER NOT NULL,
+            "ResolutionNote" TEXT NULL,
+            "ResolvedAt" TEXT NULL
+        );
+        CREATE INDEX IF NOT EXISTS "IX_OperatorIncidents_IsResolved_CreatedAt"
+            ON "OperatorIncidents" ("IsResolved", "CreatedAt");
+        CREATE INDEX IF NOT EXISTS "IX_OperatorIncidents_SagaId"
+            ON "OperatorIncidents" ("SagaId");
+        """);
+}
+await using (var database = await orderDbFactory.CreateDbContextAsync())
+{
+    await database.Database.ExecuteSqlRawAsync(
+        "CREATE INDEX IF NOT EXISTS \"IX_Orders_StepTimeoutAt\" ON \"Orders\" (\"StepTimeoutAt\");");
+    await database.Database.ExecuteSqlRawAsync(
+        "CREATE INDEX IF NOT EXISTS \"IX_Orders_State\" ON \"Orders\" (\"State\");");
+}
 
 app.UseCors();
 
 app.MapGet("/health", () => Results.Ok(new { service = "OrderService", status = "Healthy" }));
 
-app.MapPost("/orders", async (
+app.MapPost("/orders", (
     CreateOrderRequest request,
-    SagaOrchestrator orchestrator,
-    CancellationToken ct) =>
+    OrderSagaEngine engine) =>
 {
     try
     {
-        var saga = await orchestrator.ExecuteOrderSagaAsync(request, ct);
-        return Results.Accepted($"/orders/{saga.OrderId}", saga);
+        var (saga, _, _) = engine.CreateOrder(request);
+        return Results.Accepted($"/orders/{saga.OrderId}", new
+        {
+            saga.OrderId,
+            saga.SagaId,
+            saga.State,
+            saga.CreatedAt
+        });
     }
     catch (ArgumentException ex)
     {
@@ -70,36 +109,6 @@ app.MapGet("/orders/{orderId:guid}", (Guid orderId, OrderSagaStore store) =>
     store.TryGetByOrderId(orderId, out var saga)
         ? Results.Ok(saga)
         : Results.NotFound());
-
-app.MapPost("/orders/events/inventory-reserved", (InventoryReservedEvent evt, OrderSagaEngine engine) =>
-{
-    var nextCommand = engine.HandleInventoryReserved(evt);
-    return Results.Ok(new { handled = true, nextCommand });
-});
-
-app.MapPost("/orders/events/inventory-reservation-failed", (InventoryReservationFailedEvent evt, OrderSagaEngine engine) =>
-{
-    var compensationCommand = engine.HandleInventoryReservationFailed(evt);
-    return Results.Ok(new { handled = true, compensationCommand });
-});
-
-app.MapPost("/orders/events/payment-completed", (PaymentCompletedEvent evt, OrderSagaEngine engine) =>
-{
-    engine.HandlePaymentCompleted(evt);
-    return Results.Ok(new { handled = true });
-});
-
-app.MapPost("/orders/events/payment-failed", (PaymentFailedEvent evt, OrderSagaEngine engine) =>
-{
-    var compensationCommand = engine.HandlePaymentFailed(evt);
-    return Results.Ok(new { handled = true, compensationCommand });
-});
-
-app.MapPost("/orders/events/inventory-released", (InventoryReleasedEvent evt, OrderSagaEngine engine) =>
-{
-    engine.HandleInventoryReleased(evt);
-    return Results.Ok(new { handled = true });
-});
 
 app.MapPost("/orders/watchdog/run", (OrderSagaEngine engine) =>
 {
@@ -123,5 +132,24 @@ app.MapPost("/orders/{orderId:guid}/resolve-attention", (
         return Results.BadRequest(new { error = ex.Message });
     }
 });
+
+app.MapGet("/orders/operations/attention", (OrderSagaStore store) =>
+    Results.Ok(store.SagasByOrderId.Values
+        .Where(saga => saga.State == SagaState.NeedsAttention)
+        .OrderByDescending(saga => saga.UpdatedAt)));
+
+app.MapGet("/orders/operations/inconsistent", (OrderSagaStore store) =>
+    Results.Ok(store.SagasByOrderId.Values
+        .Where(saga => saga.State == SagaState.Inconsistent)
+        .OrderByDescending(saga => saga.UpdatedAt)));
+
+app.MapGet("/orders/operations/incidents", (bool? includeResolved, OrderSagaStore store) =>
+    Results.Ok(store.GetOperatorIncidents(includeResolved ?? false)));
+
+app.MapGet("/orders/{orderId:guid}/retries", (Guid orderId, OrderSagaStore store) =>
+    store.TryGetByOrderId(orderId, out var saga)
+        ? Results.Ok(saga.AuditTrail.Where(entry =>
+            entry.EventType.Contains("Retry", StringComparison.OrdinalIgnoreCase)))
+        : Results.NotFound());
 
 app.Run();
