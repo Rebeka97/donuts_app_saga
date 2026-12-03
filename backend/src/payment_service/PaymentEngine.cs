@@ -98,7 +98,7 @@ public sealed class PaymentEngine
                     ErrorKind.Transient,
                     "PSP timeout / unknown outcome during authorization.",
                     now);
-                _store.ByIdempotencyKey[key] = record;
+                _store.Save(record);
 
                 return new PaymentFailedEvent(
                     payload.OrderId,
@@ -122,7 +122,7 @@ public sealed class PaymentEngine
                     ErrorKind.PermanentBusinessError,
                     "Card declined permanently by issuer.",
                     now);
-                _store.ByIdempotencyKey[key] = record;
+                _store.Save(record);
 
                 return new PaymentFailedEvent(
                     payload.OrderId,
@@ -151,7 +151,7 @@ public sealed class PaymentEngine
                     ErrorKind.Transient,
                     $"Transient PSP error (suggested backoff: {backoff.TotalMilliseconds:F0}ms).",
                     now);
-                _store.ByIdempotencyKey[key] = record;
+                _store.Save(record);
 
                 return new PaymentFailedEvent(
                     payload.OrderId,
@@ -173,7 +173,7 @@ public sealed class PaymentEngine
                 null,
                 null,
                 now);
-            _store.ByIdempotencyKey[key] = completed;
+            _store.Save(completed);
 
             return new PaymentCompletedEvent(
                 payload.OrderId,
@@ -193,7 +193,8 @@ public sealed class PaymentEngine
         {
             lock (_store)
             {
-                existing.Status = PaymentStatus.Cancelled;
+                existing = existing with { Status = PaymentStatus.Cancelled };
+                _store.Save(existing);
             }
 
             return new PaymentCancelledEvent(
@@ -222,8 +223,8 @@ public sealed class PaymentEngine
 
         lock (_store)
         {
-            record.Status = request.FinalStatus;
-            updated = record;
+            updated = record with { Status = request.FinalStatus };
+            _store.Save(updated);
             return true;
         }
     }

@@ -19,11 +19,17 @@ The authentication API is in `src/auth_service` and listens on port 5104:
 dotnet run --project src/auth_service/AuthService.csproj -- --urls http://localhost:5104
 ```
 
-AuthService and OrderService use separate SQLite databases (`auth.db` and
-`orders.db`) in their respective project directories. Their schemas are created
-at startup. Override the database locations with `ConnectionStrings__Auth` or
-`ConnectionStrings__Orders` when needed. These local database files are ignored
-by Git.
+Each stateful service uses its own SQLite database in its project directory:
+AuthService (`auth.db`), OrderService (`orders.db`), InventoryService
+(`inventory.db`), and PaymentService (`payments.db`). Their schemas are created
+at startup. Override database locations with `ConnectionStrings__Auth`,
+`ConnectionStrings__Orders`, `ConnectionStrings__Inventory`, or
+`ConnectionStrings__Payments`. These local database files are ignored by Git.
+
+InventoryService persists its catalog, available/reserved quantities, and
+processed-command idempotency results. PaymentService persists payment records
+and their idempotency keys, including status changes made by cancellation or
+reconciliation endpoints.
 
 AuthService creates a demo account on first startup if it does not already
 exist:

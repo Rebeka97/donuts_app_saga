@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using BuildingBlocks;
+using Microsoft.EntityFrameworkCore;
 
 namespace InventoryService;
 
@@ -36,13 +37,78 @@ public sealed record StockFaultSimulationRequest(
 
 public sealed class InventoryStore
 {
+    private readonly IDbContextFactory<InventoryDbContext> _dbContextFactory;
+
     public ConcurrentDictionary<Guid, DonutStockItem> Items { get; } = new();
     public List<DonutStockItem> Catalog { get; } = [];
     public ConcurrentDictionary<string, StockMutationResult> ProcessedCommands { get; } = new();
 
-    public InventoryStore()
+    public InventoryStore(IDbContextFactory<InventoryDbContext> dbContextFactory)
     {
-        SeedDefaultDonuts();
+        _dbContextFactory = dbContextFactory;
+
+        using var database = _dbContextFactory.CreateDbContext();
+        var storedItems = database.StockItems.AsNoTracking().ToList();
+        if (storedItems.Count == 0)
+        {
+            SeedDefaultDonuts();
+            PersistState();
+        }
+        else
+        {
+            foreach (var storedItem in storedItems)
+            {
+                var item = FromEntity(storedItem);
+                Items[item.DonutId] = item;
+                Catalog.Add(item);
+            }
+        }
+
+        foreach (var command in database.ProcessedCommands.AsNoTracking())
+        {
+            ProcessedCommands[command.IdempotencyKey] = new StockMutationResult(
+                command.Accepted,
+                command.Status,
+                command.Reason,
+                command.ErrorKind);
+        }
+    }
+
+    public void PersistState()
+    {
+        using var database = _dbContextFactory.CreateDbContext();
+        using var transaction = database.Database.BeginTransaction();
+
+        var storedItems = database.StockItems.ToDictionary(item => item.DonutId);
+        foreach (var item in Items.Values)
+        {
+            if (!storedItems.TryGetValue(item.DonutId, out var entity))
+            {
+                entity = new InventoryStockEntity { DonutId = item.DonutId };
+                database.StockItems.Add(entity);
+            }
+
+            CopyToEntity(item, entity);
+        }
+
+        var storedCommands = database.ProcessedCommands
+            .ToDictionary(command => command.IdempotencyKey);
+        foreach (var (key, result) in ProcessedCommands)
+        {
+            if (!storedCommands.TryGetValue(key, out var entity))
+            {
+                entity = new ProcessedInventoryCommandEntity { IdempotencyKey = key };
+                database.ProcessedCommands.Add(entity);
+            }
+
+            entity.Accepted = result.Accepted;
+            entity.Status = result.Status;
+            entity.Reason = result.Reason;
+            entity.ErrorKind = result.ErrorKind;
+        }
+
+        database.SaveChanges();
+        transaction.Commit();
     }
 
     private void SeedDefaultDonuts()
@@ -140,4 +206,45 @@ public sealed class InventoryStore
             AvailableQuantity = 50,
             ReservedQuantity = 0
         };
+
+    private static DonutStockItem FromEntity(InventoryStockEntity entity) =>
+        new()
+        {
+            DonutId = entity.DonutId,
+            Name = entity.Name,
+            Description = entity.Description,
+            Picture = entity.Picture,
+            Price = entity.Price,
+            Discount = entity.Discount,
+            IsFilled = entity.IsFilled,
+            IsGlazed = entity.IsGlazed,
+            Macros = new DonutMacros(
+                entity.Calories,
+                entity.Protein,
+                entity.Fat,
+                entity.Carbs),
+            AvailableQuantity = entity.AvailableQuantity,
+            ReservedQuantity = entity.ReservedQuantity,
+            SimulateTransientFailure = entity.SimulateTransientFailure,
+            SimulatePermanentFailure = entity.SimulatePermanentFailure
+        };
+
+    private static void CopyToEntity(DonutStockItem item, InventoryStockEntity entity)
+    {
+        entity.Name = item.Name;
+        entity.Description = item.Description;
+        entity.Picture = item.Picture;
+        entity.Price = item.Price;
+        entity.Discount = item.Discount;
+        entity.IsFilled = item.IsFilled;
+        entity.IsGlazed = item.IsGlazed;
+        entity.Calories = item.Macros.Calories;
+        entity.Protein = item.Macros.Protein;
+        entity.Fat = item.Macros.Fat;
+        entity.Carbs = item.Macros.Carbs;
+        entity.AvailableQuantity = item.AvailableQuantity;
+        entity.ReservedQuantity = item.ReservedQuantity;
+        entity.SimulateTransientFailure = item.SimulateTransientFailure;
+        entity.SimulatePermanentFailure = item.SimulatePermanentFailure;
+    }
 }

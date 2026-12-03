@@ -1,9 +1,16 @@
 using BuildingBlocks;
 using InventoryService;
+using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
 
+var databasePath = Path.Combine(builder.Environment.ContentRootPath, "inventory.db");
+var connectionString = builder.Configuration.GetConnectionString("Inventory")
+    ?? $"Data Source={databasePath}";
+
 builder.Services.Configure<SagaOptions>(builder.Configuration.GetSection(SagaOptions.SectionName));
+builder.Services.AddDbContextFactory<InventoryDbContext>(options =>
+    options.UseSqlite(connectionString));
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<InventoryStore>();
 builder.Services.AddSingleton<InventoryEngine>();
@@ -19,6 +26,13 @@ builder.Services.AddCors(options =>
 });
 
 var app = builder.Build();
+
+var inventoryDbFactory = app.Services.GetRequiredService<IDbContextFactory<InventoryDbContext>>();
+await using (var database = await inventoryDbFactory.CreateDbContextAsync())
+{
+    await database.Database.EnsureCreatedAsync();
+}
+app.Services.GetRequiredService<InventoryStore>();
 
 app.UseCors();
 app.UseStaticFiles();

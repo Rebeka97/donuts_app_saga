@@ -74,7 +74,7 @@ public sealed class InventoryEngine
                         "Rejected",
                         $"Unknown donut {reqItem.DonutId}.",
                         ErrorKind.PermanentBusinessError);
-                    RecordIdempotency(envelope.IdempotencyKey, fail);
+                    PersistChanges(envelope.IdempotencyKey, fail);
 
                     return new InventoryReservationFailedEvent(
                         envelope.Payload.OrderId,
@@ -91,7 +91,7 @@ public sealed class InventoryEngine
                         "Rejected",
                         $"Permanent business rule violation on donut '{stock.Name}'.",
                         ErrorKind.PermanentBusinessError);
-                    RecordIdempotency(envelope.IdempotencyKey, fail);
+                    PersistChanges(envelope.IdempotencyKey, fail);
 
                     return new InventoryReservationFailedEvent(
                         envelope.Payload.OrderId,
@@ -123,7 +123,7 @@ public sealed class InventoryEngine
                         "Rejected",
                         $"Insufficient stock for '{stock.Name}': requested {reqItem.Quantity}, available {stock.AvailableQuantity}.",
                         ErrorKind.PermanentBusinessError);
-                    RecordIdempotency(envelope.IdempotencyKey, fail);
+                    PersistChanges(envelope.IdempotencyKey, fail);
 
                     return new InventoryReservationFailedEvent(
                         envelope.Payload.OrderId,
@@ -134,6 +134,7 @@ public sealed class InventoryEngine
                 }
             }
 
+            var previousStock = CaptureStock();
             foreach (var reqItem in envelope.Payload.Items)
             {
                 var stock = _store.Items[reqItem.DonutId];
@@ -142,7 +143,10 @@ public sealed class InventoryEngine
             }
 
             var success = new StockMutationResult(true, "Reserved");
-            RecordIdempotency(envelope.IdempotencyKey, success);
+            PersistChanges(
+                envelope.IdempotencyKey,
+                success,
+                () => RestoreStock(previousStock));
 
             return new InventoryReservedEvent(
                 envelope.Payload.OrderId,
@@ -181,6 +185,7 @@ public sealed class InventoryEngine
                     now);
             }
 
+            var previousStock = CaptureStock();
             foreach (var reqItem in envelope.Payload.Items)
             {
                 if (_store.Items.TryGetValue(reqItem.DonutId, out var stock))
@@ -192,7 +197,10 @@ public sealed class InventoryEngine
             }
 
             var ok = new StockMutationResult(true, "Released", envelope.Payload.Reason);
-            RecordIdempotency(envelope.IdempotencyKey, ok);
+            PersistChanges(
+                envelope.IdempotencyKey,
+                ok,
+                () => RestoreStock(previousStock));
 
             return new InventoryReleasedEvent(
                 envelope.Payload.OrderId,
@@ -211,6 +219,10 @@ public sealed class InventoryEngine
 
         lock (_store)
         {
+            var previousState = (
+                stock.AvailableQuantity,
+                stock.SimulateTransientFailure,
+                stock.SimulatePermanentFailure);
             stock.SimulateTransientFailure = request.SimulateTransientFailure;
             stock.SimulatePermanentFailure = request.SimulatePermanentFailure;
             if (request.SetAvailableQuantity.HasValue)
@@ -218,16 +230,68 @@ public sealed class InventoryEngine
                 stock.AvailableQuantity = Math.Max(0, request.SetAvailableQuantity.Value);
             }
 
+            PersistChanges(
+                rollback: () =>
+                {
+                    stock.AvailableQuantity = previousState.AvailableQuantity;
+                    stock.SimulateTransientFailure = previousState.SimulateTransientFailure;
+                    stock.SimulatePermanentFailure = previousState.SimulatePermanentFailure;
+                });
             updated = stock;
             return true;
         }
     }
 
-    private void RecordIdempotency(string? key, StockMutationResult result)
+    private Dictionary<Guid, (int Available, int Reserved)> CaptureStock() =>
+        _store.Items.Values.ToDictionary(
+            item => item.DonutId,
+            item => (item.AvailableQuantity, item.ReservedQuantity));
+
+    private void RestoreStock(Dictionary<Guid, (int Available, int Reserved)> snapshot)
     {
-        if (!string.IsNullOrWhiteSpace(key))
+        foreach (var (donutId, quantities) in snapshot)
         {
+            if (_store.Items.TryGetValue(donutId, out var item))
+            {
+                item.AvailableQuantity = quantities.Available;
+                item.ReservedQuantity = quantities.Reserved;
+            }
+        }
+    }
+
+    private void PersistChanges(
+        string? key = null,
+        StockMutationResult? result = null,
+        Action? rollback = null)
+    {
+        StockMutationResult? previousResult = null;
+        var hasPreviousResult = false;
+        if (!string.IsNullOrWhiteSpace(key) &&
+            _store.ProcessedCommands.TryGetValue(key, out var existingResult))
+        {
+            previousResult = existingResult;
+            hasPreviousResult = true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(key) && result is not null)
             _store.ProcessedCommands[key] = result;
+
+        try
+        {
+            _store.PersistState();
+        }
+        catch
+        {
+            rollback?.Invoke();
+            if (!string.IsNullOrWhiteSpace(key))
+            {
+                if (hasPreviousResult && previousResult is not null)
+                    _store.ProcessedCommands[key] = previousResult;
+                else
+                    _store.ProcessedCommands.TryRemove(key, out _);
+            }
+
+            throw;
         }
     }
 }
