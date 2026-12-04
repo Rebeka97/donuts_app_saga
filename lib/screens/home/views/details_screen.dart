@@ -25,6 +25,7 @@ class DetailsScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final surface = Theme.of(context).colorScheme.surface;
+    final isSoldOut = donut.availableQuantity <= 0;
     final pageWidth = MediaQuery.of(context).size.width
         .clamp(0.0, AppDimens.maxContentWidth)
         .toDouble();
@@ -103,10 +104,26 @@ class DetailsScreen extends StatelessWidget {
                           width: double.infinity,
                           height: AppDimens.detailsButtonHeight,
                           child: PrimaryButton(
-                            label: AppStrings.buyNow,
-                            onPressed: () {
+                            label: isSoldOut ? 'Sold Out' : AppStrings.buyNow,
+                            onPressed: isSoldOut
+                                ? null
+                                : () {
                               final cartCubit = context.read<CartCubit>();
-                              cartCubit.addDonut(donut);
+                              final added = cartCubit.addDonut(donut);
+                              if (!added) {
+                                ScaffoldMessenger.of(context)
+                                  ..hideCurrentSnackBar()
+                                  ..showSnackBar(
+                                    SnackBar(
+                                      content: Text(
+                                        donut.availableQuantity == 0
+                                            ? '${donut.name} is out of stock'
+                                            : '${donut.name} has reached its stock limit',
+                                      ),
+                                    ),
+                                  );
+                                return;
+                              }
                               Navigator.push(
                                 context,
                                 MaterialPageRoute(

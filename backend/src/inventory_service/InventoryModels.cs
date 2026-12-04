@@ -1,8 +1,17 @@
 using System.Collections.Concurrent;
 using BuildingBlocks;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 namespace InventoryService;
+
+public sealed class InventoryOptions
+{
+    public const string SectionName = "Inventory";
+
+    public int DefaultInitialQuantity { get; set; } = 100;
+    public Dictionary<string, int> InitialQuantities { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+}
 
 public sealed class DonutStockItem
 {
@@ -15,6 +24,7 @@ public sealed class DonutStockItem
     public bool IsFilled { get; init; }
     public bool IsGlazed { get; init; }
     public DonutMacros Macros { get; init; } = new(null, null, null, null);
+    public int InitialQuantity { get; set; }
     public int AvailableQuantity { get; set; }
     public int ReservedQuantity { get; set; }
     public bool SimulateTransientFailure { get; set; }
@@ -38,30 +48,58 @@ public sealed record StockFaultSimulationRequest(
 public sealed class InventoryStore
 {
     private readonly IDbContextFactory<InventoryDbContext> _dbContextFactory;
+    private readonly InventoryOptions _options;
 
     public ConcurrentDictionary<Guid, DonutStockItem> Items { get; } = new();
     public List<DonutStockItem> Catalog { get; } = [];
     public ConcurrentDictionary<string, StockMutationResult> ProcessedCommands { get; } = new();
 
-    public InventoryStore(IDbContextFactory<InventoryDbContext> dbContextFactory)
+    public InventoryStore(
+        IDbContextFactory<InventoryDbContext> dbContextFactory,
+        IOptions<InventoryOptions> options)
     {
         _dbContextFactory = dbContextFactory;
+        _options = options.Value;
+        if (_options.DefaultInitialQuantity < 0)
+            throw new InvalidOperationException("Inventory:DefaultInitialQuantity cannot be negative.");
 
         using var database = _dbContextFactory.CreateDbContext();
         var storedItems = database.StockItems.AsNoTracking().ToList();
         if (storedItems.Count == 0)
         {
             SeedDefaultDonuts();
+            ValidateConfiguredItems(Catalog.Select(item => item.Name));
             PersistState();
         }
         else
         {
+            ValidateConfiguredItems(storedItems.Select(item => item.Name));
+            var stockChanged = false;
             foreach (var storedItem in storedItems)
             {
+                var targetInitialQuantity = GetInitialQuantity(storedItem.Name);
+                var quantityDelta = targetInitialQuantity - storedItem.InitialQuantity;
+                var updatedAvailableQuantity = checked(storedItem.AvailableQuantity + quantityDelta);
+                if (targetInitialQuantity < storedItem.ReservedQuantity || updatedAvailableQuantity < 0)
+                {
+                    throw new InvalidOperationException(
+                        $"Initial stock for '{storedItem.Name}' cannot be reduced below its reserved/sold quantity.");
+                }
+
+                if (quantityDelta != 0)
+                {
+                    storedItem.InitialQuantity = targetInitialQuantity;
+                    storedItem.AvailableQuantity = updatedAvailableQuantity;
+                    stockChanged = true;
+                }
+
                 var item = FromEntity(storedItem);
                 Items[item.DonutId] = item;
                 Catalog.Add(item);
             }
+
+            if (stockChanged)
+                PersistState();
         }
 
         foreach (var command in database.ProcessedCommands.AsNoTracking())
@@ -188,9 +226,34 @@ public sealed class InventoryStore
 
         foreach (var item in defaults)
         {
+            item.InitialQuantity = GetInitialQuantity(item.Name);
+            item.AvailableQuantity = item.InitialQuantity;
             Items[item.DonutId] = item;
             Catalog.Add(item);
         }
+    }
+
+    private int GetInitialQuantity(string itemName)
+    {
+        var configuredQuantity = _options.InitialQuantities
+            .FirstOrDefault(pair =>
+                string.Equals(pair.Key, itemName, StringComparison.OrdinalIgnoreCase));
+        var quantity = configuredQuantity.Key is null
+            ? _options.DefaultInitialQuantity
+            : configuredQuantity.Value;
+        if (quantity < 0)
+            throw new InvalidOperationException($"Initial stock for '{itemName}' cannot be negative.");
+
+        return quantity;
+    }
+
+    private void ValidateConfiguredItems(IEnumerable<string> availableNames)
+    {
+        var knownNames = new HashSet<string>(availableNames, StringComparer.OrdinalIgnoreCase);
+        var unknownName = _options.InitialQuantities.Keys.FirstOrDefault(name => !knownNames.Contains(name));
+        if (unknownName is not null)
+            throw new InvalidOperationException(
+                $"Inventory:InitialQuantities contains unknown donut '{unknownName}'.");
     }
 
     private static DonutStockItem CreateDonut(
@@ -212,7 +275,7 @@ public sealed class InventoryStore
             Discount = discount,
             IsFilled = isFilled,
             IsGlazed = isGlazed,
-            AvailableQuantity = 50,
+            AvailableQuantity = 100,
             ReservedQuantity = 0
         };
 
@@ -232,6 +295,7 @@ public sealed class InventoryStore
                 entity.Protein,
                 entity.Fat,
                 entity.Carbs),
+            InitialQuantity = entity.InitialQuantity,
             AvailableQuantity = entity.AvailableQuantity,
             ReservedQuantity = entity.ReservedQuantity,
             SimulateTransientFailure = entity.SimulateTransientFailure,
@@ -251,6 +315,7 @@ public sealed class InventoryStore
         entity.Protein = item.Macros.Protein;
         entity.Fat = item.Macros.Fat;
         entity.Carbs = item.Macros.Carbs;
+        entity.InitialQuantity = item.InitialQuantity;
         entity.AvailableQuantity = item.AvailableQuantity;
         entity.ReservedQuantity = item.ReservedQuantity;
         entity.SimulateTransientFailure = item.SimulateTransientFailure;

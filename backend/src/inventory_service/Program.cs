@@ -10,6 +10,7 @@ var connectionString = builder.Configuration.GetConnectionString("Inventory")
 
 builder.Services.Configure<SagaOptions>(builder.Configuration.GetSection(SagaOptions.SectionName));
 builder.Services.Configure<RabbitMqOptions>(builder.Configuration.GetSection(RabbitMqOptions.SectionName));
+builder.Services.Configure<InventoryOptions>(builder.Configuration.GetSection(InventoryOptions.SectionName));
 builder.Services.AddDbContextFactory<InventoryDbContext>(options =>
     options.UseSqlite(connectionString));
 builder.Services.AddSingleton(TimeProvider.System);
@@ -40,6 +41,11 @@ await using (var database = await inventoryDbFactory.CreateDbContextAsync())
     await database.Database.EnsureCreatedAsync();
 }
 await OutboxMessage.EnsureStorageAsync(inventoryDbFactory);
+await OutboxMessage.EnsureColumnAsync(
+    inventoryDbFactory,
+    "StockItems",
+    "InitialQuantity",
+    "INTEGER NOT NULL DEFAULT 50");
 app.Services.GetRequiredService<InventoryStore>();
 
 app.UseCors();
@@ -60,6 +66,7 @@ app.MapGet("/donuts", (HttpRequest request, InventoryStore store) =>
             description = i.Description,
             price = i.Price,
             discount = i.Discount,
+            availableQuantity = i.AvailableQuantity,
             picture = $"{request.Scheme}://{request.Host}/images/{Uri.EscapeDataString(i.Picture)}",
             isFilled = i.IsFilled,
             isGlazed = i.IsGlazed,

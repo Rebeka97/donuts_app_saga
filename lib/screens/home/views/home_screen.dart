@@ -87,23 +87,30 @@ class HomeScreen extends StatelessWidget {
           ),
         ],
       ),
-      body: MaxWidthContent(
-        child: Padding(
-          padding: const EdgeInsets.all(AppDimens.spaceL),
-          child: BlocBuilder<GetDonutBloc, GetDonutState>(
-            builder: (context, state) => switch (state) {
-              GetDonutSuccess() => _DonutGrid(donuts: state.donuts),
-              GetDonutFailure() => Center(
-                child: SingleChildScrollView(
-                  padding: const EdgeInsets.all(24),
-                  child: Text(state.message, textAlign: TextAlign.center),
+      body: BlocListener<GetDonutBloc, GetDonutState>(
+        listener: (context, state) {
+          if (state case GetDonutSuccess(:final donuts)) {
+            context.read<CartCubit>().updateAvailability(donuts);
+          }
+        },
+        child: MaxWidthContent(
+          child: Padding(
+            padding: const EdgeInsets.all(AppDimens.spaceL),
+            child: BlocBuilder<GetDonutBloc, GetDonutState>(
+              builder: (context, state) => switch (state) {
+                GetDonutSuccess() => _DonutGrid(donuts: state.donuts),
+                GetDonutFailure() => Center(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.all(24),
+                    child: Text(state.message, textAlign: TextAlign.center),
+                  ),
                 ),
-              ),
-              GetDonutLoading() => const Center(
-                child: CircularProgressIndicator(),
-              ),
-              _ => const Center(child: Text(AppStrings.genericError)),
-            },
+                GetDonutLoading() => const Center(
+                  child: CircularProgressIndicator(),
+                ),
+                _ => const Center(child: Text(AppStrings.genericError)),
+              },
+            ),
           ),
         ),
       ),
@@ -144,12 +151,18 @@ class _DonutGrid extends StatelessWidget {
             return DonutCard(
               donut: donut,
               onAdd: () {
-                context.read<CartCubit>().addDonut(donut);
+                final added = context.read<CartCubit>().addDonut(donut);
                 ScaffoldMessenger.of(context)
                   ..hideCurrentSnackBar()
                   ..showSnackBar(
                     SnackBar(
-                      content: Text('${donut.name} added to cart'),
+                      content: Text(
+                        added
+                            ? '${donut.name} added to cart'
+                            : donut.availableQuantity == 0
+                            ? '${donut.name} is out of stock'
+                            : '${donut.name} has reached its stock limit',
+                      ),
                       duration: const Duration(seconds: 1),
                     ),
                   );

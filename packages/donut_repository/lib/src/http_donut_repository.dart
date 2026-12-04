@@ -10,7 +10,7 @@ class HttpDonutRepository implements DonutRepo {
     required String baseUrl,
     String donutsPath = '/donuts',
     http.Client? httpClient,
-    this._pollInterval = const Duration(seconds: 30),
+    this._pollInterval = const Duration(seconds: 5),
   }) : _baseUrl = baseUrl.endsWith('/')
            ? baseUrl.substring(0, baseUrl.length - 1)
            : baseUrl,
@@ -70,6 +70,7 @@ class HttpDonutRepository implements DonutRepo {
       normalized['description'] ??= normalized['decription'] ?? '';
       normalized['price'] ??= 0.0;
       normalized['discount'] ??= 0.0;
+      normalized['availableQuantity'] ??= 100;
       normalized['macros'] ??= <String, dynamic>{
         'calories': null,
         'protein': null,

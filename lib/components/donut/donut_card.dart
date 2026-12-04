@@ -29,6 +29,7 @@ class DonutCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final borderRadius = BorderRadius.circular(AppDimens.radiusCard);
+    final isSoldOut = donut.availableQuantity <= 0;
 
     return Material(
       elevation: AppDimens.elevation,
@@ -114,19 +115,41 @@ class DonutCard extends StatelessWidget {
                 child: Row(
                   children: [
                     Expanded(
-                      child: FittedBox(
-                        fit: BoxFit.scaleDown,
-                        alignment: Alignment.centerLeft,
-                        child: DonutPrice(
-                          price: donut.price,
-                          discount: donut.discount,
-                          fontFamily: AppFonts.roboto,
-                          direction: Axis.horizontal,
-                          alignment: CrossAxisAlignment.center,
-                        ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          FittedBox(
+                            fit: BoxFit.scaleDown,
+                            alignment: Alignment.centerLeft,
+                            child: DonutPrice(
+                              price: donut.price,
+                              discount: donut.discount,
+                              fontFamily: AppFonts.roboto,
+                              direction: Axis.horizontal,
+                              alignment: CrossAxisAlignment.center,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            isSoldOut
+                                ? 'SOLD OUT'
+                                : '${donut.availableQuantity} available',
+                            style: TextStyle(
+                              color: isSoldOut
+                                  ? Theme.of(context).colorScheme.error
+                                  : AppColors.mutedText,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                    _AddButton(onPressed: onAdd ?? () {}),
+                    if (!isSoldOut)
+                      _AddButton(onPressed: onAdd ?? () {})
+                    else
+                      const SizedBox(width: AppDimens.addButtonSize),
                   ],
                 ),
               ),
@@ -146,6 +169,7 @@ class _AddButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return IconButton.filled(
+      tooltip: 'Add to cart',
       onPressed: onPressed,
       padding: EdgeInsets.zero,
       constraints: BoxConstraints.tight(

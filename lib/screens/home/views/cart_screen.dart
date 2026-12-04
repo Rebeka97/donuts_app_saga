@@ -10,6 +10,7 @@ import 'package:donuts_app/core/constants/app_strings.dart';
 import 'package:donuts_app/screens/home/blocs/cart/cart.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:http/http.dart' as http;
 
@@ -32,6 +33,14 @@ class _CartScreenState extends State<CartScreen> {
 
   Future<void> _submitOrder(BuildContext context, CartState state) async {
     if (_isSubmitting || state.items.isEmpty) return;
+    if (state.hasStockIssues) {
+      await _showOrderResult(
+        context,
+        succeeded: false,
+        message: 'One or more quantities exceed the available stock.',
+      );
+      return;
+    }
 
     setState(() => _isSubmitting = true);
 
@@ -236,7 +245,14 @@ class _CartScreenState extends State<CartScreen> {
                               ),
                             ),
                             IconButton(
+                              tooltip: 'Decrease quantity',
                               icon: const Icon(CupertinoIcons.minus_circle),
+                              visualDensity: VisualDensity.compact,
+                              constraints: const BoxConstraints.tightFor(
+                                width: 36,
+                                height: 36,
+                              ),
+                              padding: EdgeInsets.zero,
                               onPressed: _isSubmitting
                                   ? null
                                   : () => context
@@ -246,16 +262,30 @@ class _CartScreenState extends State<CartScreen> {
                                           item.quantity - 1,
                                         ),
                             ),
-                            Text(
-                              '${item.quantity}',
-                              style: const TextStyle(
-                                fontWeight: FontWeight.bold,
-                                fontSize: 16,
-                              ),
+                            _CartQuantityField(
+                              donutId: item.donut.donutId,
+                              quantity: item.quantity,
+                              availableQuantity:
+                                  item.donut.availableQuantity,
+                              onSubmitted: (quantity) => context
+                                  .read<CartCubit>()
+                                  .updateQuantity(
+                                    item.donut.donutId,
+                                    quantity,
+                                  ),
                             ),
                             IconButton(
+                              tooltip: 'Increase quantity',
                               icon: const Icon(CupertinoIcons.plus_circle),
-                              onPressed: _isSubmitting
+                              visualDensity: VisualDensity.compact,
+                              constraints: const BoxConstraints.tightFor(
+                                width: 36,
+                                height: 36,
+                              ),
+                              padding: EdgeInsets.zero,
+                              onPressed: _isSubmitting ||
+                                      item.quantity >=
+                                          item.donut.availableQuantity
                                   ? null
                                   : () => context
                                         .read<CartCubit>()
@@ -270,6 +300,12 @@ class _CartScreenState extends State<CartScreen> {
                                 CupertinoIcons.delete,
                                 color: AppColors.pink,
                               ),
+                              visualDensity: VisualDensity.compact,
+                              constraints: const BoxConstraints.tightFor(
+                                width: 36,
+                                height: 36,
+                              ),
+                              padding: EdgeInsets.zero,
                               onPressed: _isSubmitting
                                   ? null
                                   : () => context.read<CartCubit>().removeDonut(
@@ -315,6 +351,17 @@ class _CartScreenState extends State<CartScreen> {
                             ),
                           ],
                         ),
+                        if (state.hasStockIssues) ...[
+                          const SizedBox(height: AppDimens.spaceS),
+                          Text(
+                            'Some items exceed current stock. Update or remove them to continue.',
+                            style: TextStyle(
+                              color: Theme.of(context).colorScheme.error,
+                              fontSize: 13,
+                            ),
+                            textAlign: TextAlign.center,
+                          ),
+                        ],
                         const SizedBox(height: AppDimens.spaceM),
                         SizedBox(
                           width: double.infinity,
@@ -323,7 +370,7 @@ class _CartScreenState extends State<CartScreen> {
                             label: _isSubmitting
                                 ? 'Placing Order...'
                                 : 'Place Order',
-                            onPressed: _isSubmitting
+                            onPressed: _isSubmitting || state.hasStockIssues
                                 ? null
                                 : () => _submitOrder(context, state),
                             radius: AppDimens.radiusButton,
@@ -339,6 +386,122 @@ class _CartScreenState extends State<CartScreen> {
             ],
           );
         },
+      ),
+    );
+  }
+}
+
+class _CartQuantityField extends StatefulWidget {
+  final String donutId;
+  final int quantity;
+  final int availableQuantity;
+  final bool Function(int quantity) onSubmitted;
+
+  const _CartQuantityField({
+    required this.donutId,
+    required this.quantity,
+    required this.availableQuantity,
+    required this.onSubmitted,
+  });
+
+  @override
+  State<_CartQuantityField> createState() => _CartQuantityFieldState();
+}
+
+class _CartQuantityFieldState extends State<_CartQuantityField> {
+  late final TextEditingController _controller;
+  late final FocusNode _focusNode;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: '${widget.quantity}');
+    _focusNode = FocusNode();
+  }
+
+  @override
+  void didUpdateWidget(covariant _CartQuantityField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.quantity != widget.quantity && !_focusNode.hasFocus) {
+      _controller.text = '${widget.quantity}';
+    }
+    if (widget.quantity <= widget.availableQuantity) {
+      _error = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    _focusNode.dispose();
+    super.dispose();
+  }
+
+  void _submit(String value) {
+    final quantity = int.tryParse(value);
+    if (quantity == null ||
+        quantity < 1 ||
+        quantity > widget.availableQuantity) {
+      setState(() {
+        _error = widget.availableQuantity == 0
+            ? 'Out of stock'
+            : 'Enter 1-${widget.availableQuantity}';
+      });
+      return;
+    }
+
+    if (!widget.onSubmitted(quantity)) {
+      setState(() => _error = 'Only ${widget.availableQuantity} available');
+      return;
+    }
+
+    setState(() => _error = null);
+    _focusNode.unfocus();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final exceedsStock = widget.quantity > widget.availableQuantity;
+    return SizedBox(
+      width: 68,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          TextField(
+            key: ValueKey('cart-quantity-field-${widget.donutId}'),
+            controller: _controller,
+            focusNode: _focusNode,
+            textAlign: TextAlign.center,
+            keyboardType: TextInputType.number,
+            textInputAction: TextInputAction.done,
+            inputFormatters: [
+              FilteringTextInputFormatter.digitsOnly,
+              TextInputFormatter.withFunction((oldValue, newValue) {
+                if (newValue.text.isEmpty) return newValue;
+                final value = int.tryParse(newValue.text);
+                return value != null && value <= widget.availableQuantity
+                    ? newValue
+                    : oldValue;
+              }),
+            ],
+            decoration: const InputDecoration(
+              isDense: true,
+              contentPadding: EdgeInsets.symmetric(vertical: 8),
+              border: OutlineInputBorder(),
+            ),
+            onSubmitted: _submit,
+          ),
+          if (_error != null || exceedsStock)
+            Text(
+              _error ?? 'Only ${widget.availableQuantity} available',
+              style: TextStyle(
+                color: Theme.of(context).colorScheme.error,
+                fontSize: 9,
+              ),
+              textAlign: TextAlign.center,
+            ),
+        ],
       ),
     );
   }

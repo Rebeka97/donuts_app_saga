@@ -1,5 +1,5 @@
-using System.Collections.Concurrent;
 using System.Security.Cryptography;
+using System.Text;
 using AuthService;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Data.Sqlite;
@@ -29,8 +29,6 @@ var app = builder.Build();
 
 app.UseCors();
 
-var tokensToEmail = new ConcurrentDictionary<string, string>();
-
 static string NormalizeEmail(string email) => email.Trim().ToUpperInvariant();
 
 static string IssueToken()
@@ -38,10 +36,48 @@ static string IssueToken()
     return Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
 }
 
+static string HashToken(string token) =>
+    Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
+
+static string? GetBearerToken(HttpRequest request)
+{
+    var authHeader = request.Headers.Authorization.ToString();
+    return authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+        ? authHeader["Bearer ".Length..].Trim()
+        : null;
+}
+
+static async Task<(string Token, DateTimeOffset ExpiresAt)> CreateSessionAsync(
+    AuthDbContext database,
+    AuthUser user,
+    CancellationToken cancellationToken)
+{
+    var token = IssueToken();
+    var expiresAt = DateTimeOffset.UtcNow.AddDays(30);
+    database.Sessions.Add(new AuthSession
+    {
+        TokenHash = HashToken(token),
+        UserId = user.UserId,
+        ExpiresAt = expiresAt
+    });
+    await database.SaveChangesAsync(cancellationToken);
+    return (token, expiresAt);
+}
+
 await using (var scope = app.Services.CreateAsyncScope())
 {
     var database = scope.ServiceProvider.GetRequiredService<AuthDbContext>();
     await database.Database.EnsureCreatedAsync();
+    await database.Database.ExecuteSqlRawAsync(
+        """
+        CREATE TABLE IF NOT EXISTS "Sessions" (
+            "TokenHash" TEXT NOT NULL CONSTRAINT "PK_Sessions" PRIMARY KEY,
+            "UserId" TEXT NOT NULL,
+            "ExpiresAt" TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS "IX_Sessions_UserId"
+            ON "Sessions" ("UserId");
+        """);
 
     const string demoEmail = "test@gmail.com";
     var normalizedDemoEmail = NormalizeEmail(demoEmail);
@@ -111,12 +147,12 @@ app.MapPost("/auth/register", async (
         return Results.Conflict(new { message = "Ezzel az e-mail címmel már létezik fiók." });
     }
 
-    var token = IssueToken();
-    tokensToEmail[token] = normalizedEmail;
+    var session = await CreateSessionAsync(database, newUser, cancellationToken);
 
     return Results.Ok(new
     {
-        token,
+        token = session.Token,
+        expiresAt = session.ExpiresAt,
         user = new
         {
             userId = newUser.UserId,
@@ -160,12 +196,12 @@ app.MapPost("/auth/login", async (
         await database.SaveChangesAsync(cancellationToken);
     }
 
-    var token = IssueToken();
-    tokensToEmail[token] = normalizedEmail;
+    var session = await CreateSessionAsync(database, existingUser, cancellationToken);
 
     return Results.Ok(new
     {
-        token,
+        token = session.Token,
+        expiresAt = session.ExpiresAt,
         user = new
         {
             userId = existingUser.UserId,
@@ -181,20 +217,26 @@ app.MapGet("/auth/me", async (
     AuthDbContext database,
     CancellationToken cancellationToken) =>
 {
-    var authHeader = httpRequest.Headers.Authorization.ToString();
-    if (string.IsNullOrWhiteSpace(authHeader) || !authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
-    {
+    var token = GetBearerToken(httpRequest);
+    if (string.IsNullOrWhiteSpace(token))
         return Results.Unauthorized();
-    }
 
-    var token = authHeader["Bearer ".Length..].Trim();
-    if (!tokensToEmail.TryGetValue(token, out var normalizedEmail))
+    var tokenHash = HashToken(token);
+    var session = await database.Sessions.SingleOrDefaultAsync(
+        candidate => candidate.TokenHash == tokenHash,
+        cancellationToken);
+    if (session is null)
+        return Results.Unauthorized();
+
+    if (session.ExpiresAt <= DateTimeOffset.UtcNow)
     {
+        database.Sessions.Remove(session);
+        await database.SaveChangesAsync(cancellationToken);
         return Results.Unauthorized();
     }
 
     var user = await database.Users.SingleOrDefaultAsync(
-        candidate => candidate.NormalizedEmail == normalizedEmail,
+        candidate => candidate.UserId == session.UserId,
         cancellationToken);
     if (user is null)
     {
@@ -208,6 +250,28 @@ app.MapGet("/auth/me", async (
         name = user.Name,
         hasActiveCart = user.HasActiveCart
     });
+});
+
+app.MapPost("/auth/logout", async (
+    HttpRequest httpRequest,
+    AuthDbContext database,
+    CancellationToken cancellationToken) =>
+{
+    var token = GetBearerToken(httpRequest);
+    if (string.IsNullOrWhiteSpace(token))
+        return Results.NoContent();
+
+    var tokenHash = HashToken(token);
+    var session = await database.Sessions.SingleOrDefaultAsync(
+        candidate => candidate.TokenHash == tokenHash,
+        cancellationToken);
+    if (session is not null)
+    {
+        database.Sessions.Remove(session);
+        await database.SaveChangesAsync(cancellationToken);
+    }
+
+    return Results.NoContent();
 });
 
 app.Run();

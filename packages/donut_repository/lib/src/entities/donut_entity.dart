@@ -33,6 +33,7 @@ class DonutEntity {
   String description;
   double price;
   double discount;
+  int availableQuantity;
   Macros macros;
 
   DonutEntity({
@@ -44,6 +45,7 @@ class DonutEntity {
     required this.description,
     required this.price,
     required this.discount,
+    this.availableQuantity = 100,
     required this.macros,
   });
 
@@ -57,6 +59,7 @@ class DonutEntity {
       'description': description,
       'price': price,
       'discount': discount,
+      'availableQuantity': availableQuantity,
       'macros': macros.toEntity().toDocument(),
     };
   }
@@ -75,6 +78,7 @@ class DonutEntity {
       ),
       price: (doc['price'] as num).toDouble(),
       discount: (doc['discount'] as num).toDouble(),
+      availableQuantity: (doc['availableQuantity'] as num?)?.toInt() ?? 100,
       macros: Macros.fromEntity(MacrosEntity.fromDocument(doc['macros'])),
     );
   }

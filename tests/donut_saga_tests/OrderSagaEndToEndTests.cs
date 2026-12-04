@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using BuildingBlocks;
@@ -41,6 +42,76 @@ public sealed class OrderSagaEndToEndTests
         Assert.Equal(HttpStatusCode.OK, publicResponse.StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized, paymentResponse.StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized, inventoryResponse.StatusCode);
+    }
+
+    [Fact]
+    public async Task Inventory_defaults_to_100_and_allows_per_donut_overrides()
+    {
+        using var rig = new SagaTestRig(
+            PaymentSimulation.None,
+            initialQuantities: new Dictionary<string, int>
+            {
+                ["Blood Orange Blaze"] = 80
+            });
+
+        var stock = await rig.InventoryClient.GetFromJsonAsync<DonutStockItem[]>("/inventory");
+
+        Assert.Equal(80, Assert.Single(stock!, item => item.Name == "Blood Orange Blaze").InitialQuantity);
+        Assert.Equal(80, Assert.Single(stock!, item => item.Name == "Blood Orange Blaze").AvailableQuantity);
+        Assert.Equal(100, Assert.Single(stock!, item => item.Name == "Blueberry Cloud").AvailableQuantity);
+    }
+
+    [Fact]
+    public async Task Increasing_initial_stock_preserves_existing_order_reservations()
+    {
+        var databaseDirectory = Path.Combine(
+            Path.GetTempPath(),
+            "donut-inventory-upgrade",
+            Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(databaseDirectory);
+        var databasePath = Path.Combine(databaseDirectory, "inventory.db");
+        var databaseOptions = new DbContextOptionsBuilder<InventoryDbContext>()
+            .UseSqlite($"Data Source={databasePath}")
+            .Options;
+
+        try
+        {
+            await using (var database = new InventoryDbContext(databaseOptions))
+            {
+                await database.Database.EnsureCreatedAsync();
+                database.StockItems.Add(new InventoryStockEntity
+                {
+                    DonutId = Guid.Parse("11111111-1111-1111-1111-111111111101"),
+                    Name = "Blood Orange Blaze",
+                    Description = "Existing test stock",
+                    Picture = "blood_orange_blaze.png",
+                    Price = 5.99m,
+                    InitialQuantity = 50,
+                    AvailableQuantity = 47,
+                    ReservedQuantity = 3
+                });
+                await database.SaveChangesAsync();
+            }
+
+            using var loggerFactory = LoggerFactory.Create(_ => { });
+            var transport = new InMemoryEventTransport(
+                loggerFactory.CreateLogger<InMemoryEventTransport>());
+            using var factory = new InventoryApplicationFactory(databasePath, transport);
+            using var client = factory.CreateClient();
+            client.DefaultRequestHeaders.Authorization =
+                new AuthenticationHeaderValue("Bearer", SagaTestRig.OperatorToken);
+            var items = await client.GetFromJsonAsync<DonutStockItem[]>("/inventory");
+            var stock = Assert.Single(items!);
+
+            Assert.Equal(100, stock.InitialQuantity);
+            Assert.Equal(97, stock.AvailableQuantity);
+            Assert.Equal(3, stock.ReservedQuantity);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(databaseDirectory, recursive: true);
+        }
     }
 
     [Fact]
@@ -90,7 +161,7 @@ public sealed class OrderSagaEndToEndTests
         Assert.Equal(1, payment.RetryCount);
 
         var currentStock = await rig.GetDonutAsync();
-        Assert.Equal(50, currentStock.AvailableQuantity);
+        Assert.Equal(100, currentStock.AvailableQuantity);
         Assert.Equal(0, currentStock.ReservedQuantity);
     }
 
@@ -114,7 +185,7 @@ public sealed class OrderSagaEndToEndTests
         Assert.Equal(PaymentStatus.PendingReconciliation, payment.Status);
 
         var currentStock = await rig.GetDonutAsync();
-        Assert.Equal(49, currentStock.AvailableQuantity);
+        Assert.Equal(99, currentStock.AvailableQuantity);
         Assert.Equal(1, currentStock.ReservedQuantity);
     }
 
@@ -192,7 +263,7 @@ public sealed class OrderSagaEndToEndTests
         Assert.Contains(cancelled.AuditTrail, entry =>
             entry.EventType == nameof(PaymentCancelledEvent));
         var currentStock = await rig.GetDonutAsync();
-        Assert.Equal(50, currentStock.AvailableQuantity);
+        Assert.Equal(100, currentStock.AvailableQuantity);
         Assert.Equal(0, currentStock.ReservedQuantity);
     }
 
@@ -219,7 +290,7 @@ public sealed class OrderSagaEndToEndTests
         Assert.True(payment.CancelRequested);
 
         var currentStock = await rig.GetDonutAsync();
-        Assert.Equal(50, currentStock.AvailableQuantity);
+        Assert.Equal(100, currentStock.AvailableQuantity);
         Assert.Equal(0, currentStock.ReservedQuantity);
     }
 
@@ -477,7 +548,7 @@ public sealed class OrderSagaEndToEndTests
         Assert.Equal(1, rig.InventoryReleaseAttempts);
 
         var currentStock = await rig.GetDonutAsync();
-        Assert.Equal(49, currentStock.AvailableQuantity);
+        Assert.Equal(99, currentStock.AvailableQuantity);
         Assert.Equal(1, currentStock.ReservedQuantity);
     }
 
@@ -496,7 +567,7 @@ public sealed class OrderSagaEndToEndTests
         Assert.Single(await rig.GetPaymentsAsync());
 
         var currentStock = await rig.GetDonutAsync();
-        Assert.Equal(49, currentStock.AvailableQuantity);
+        Assert.Equal(99, currentStock.AvailableQuantity);
         Assert.Equal(1, currentStock.ReservedQuantity);
     }
 }
@@ -538,7 +609,8 @@ internal sealed class SagaTestRig : IDisposable
         int maxRetries = 0,
         bool failInventoryRelease = false,
         bool dropInitialInventoryReserve = false,
-        IPaymentProvider? paymentProvider = null)
+        IPaymentProvider? paymentProvider = null,
+        IReadOnlyDictionary<string, int>? initialQuantities = null)
     {
         _databaseDirectory = Path.Combine(
             Path.GetTempPath(),
@@ -565,7 +637,8 @@ internal sealed class SagaTestRig : IDisposable
 
         _inventoryFactory = new InventoryApplicationFactory(
             Path.Combine(_databaseDirectory, "inventory.db"),
-            _transport);
+            _transport,
+            initialQuantities);
         _paymentFactory = new PaymentApplicationFactory(
             Path.Combine(_databaseDirectory, "payments.db"),
             _transport,
@@ -785,17 +858,29 @@ internal sealed record AuditEntrySnapshot(string EventType, SagaState? StateAfte
 
 internal sealed class InventoryApplicationFactory(
     string databasePath,
-    InMemoryEventTransport transport)
+    InMemoryEventTransport transport,
+    IReadOnlyDictionary<string, int>? initialQuantities = null)
     : WebApplicationFactory<InventoryService.IntegrationTestMarker>
 {
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         builder.UseEnvironment("Testing");
         builder.ConfigureAppConfiguration((_, configuration) =>
-            configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            var settings = new Dictionary<string, string?>
             {
-                ["Operations:ApiToken"] = SagaTestRig.OperatorToken
-            }));
+                ["Operations:ApiToken"] = SagaTestRig.OperatorToken,
+                ["Inventory:DefaultInitialQuantity"] = "100"
+            };
+            if (initialQuantities is not null)
+            {
+                foreach (var (name, quantity) in initialQuantities)
+                    settings[$"Inventory:InitialQuantities:{name}"] =
+                        quantity.ToString(CultureInfo.InvariantCulture);
+            }
+
+            configuration.AddInMemoryCollection(settings);
+        });
         builder.ConfigureTestServices(services =>
         {
             services.RemoveAll<IDbContextFactory<InventoryDbContext>>();

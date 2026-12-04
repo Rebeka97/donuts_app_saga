@@ -34,6 +34,16 @@ processed-command idempotency results. PaymentService persists payment records
 and their idempotency keys, including status changes made by cancellation or
 reconciliation endpoints.
 
+Inventory starts each donut at 100 pieces by default. To set individual
+starting quantities, edit `Inventory:InitialQuantities` in
+`backend/src/inventory_service/appsettings.json`, using the exact donut name as
+the key (for example, `"Maple Bacon Crunch": 80`). The startup adjustment
+preserves existing reservations/sales: when moving from the old default of 50
+to 100, 50 pieces are added to available stock while already reserved pieces
+remain deducted. New orders reserve from available stock and therefore reduce
+it further. A configured starting quantity below already reserved/sold stock
+is rejected rather than creating negative availability.
+
 The services communicate through RabbitMQ using transactional SQLite outboxes
 and inbox deduplication. Start RabbitMQ before the three saga services. Each
 service has its own `Saga` and `RabbitMq` configuration in `appsettings.json`;
@@ -116,8 +126,10 @@ exist:
 - Email: `test@gmail.com`
 - Password: `Test123`
 
-This account is for local evaluation only. User records and order saga state
-survive service restarts; bearer tokens remain in memory and must be obtained
-again by signing in. SQLite keeps local setup simple. Switching to PostgreSQL
-later requires adding its EF Core provider and configuring the provider and
-database connection for each service.
+This account is for local evaluation only. User records and authentication
+sessions survive service restarts; sessions expire after 30 days. The Flutter
+client keeps the current session on the device so reloading the app does not
+sign the user out. Signing out revokes the server session. Order saga state is
+also persisted in SQLite. Switching to PostgreSQL later requires adding its EF
+Core provider and configuring the provider and database connection for each
+service.

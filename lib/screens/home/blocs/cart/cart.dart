@@ -33,6 +33,9 @@ class CartState extends Equatable {
 
   double get totalPrice => items.fold(0.0, (sum, item) => sum + item.subtotal);
 
+  bool get hasStockIssues =>
+      items.any((item) => item.quantity > item.donut.availableQuantity);
+
   @override
   List<Object?> get props => [items];
 }
@@ -40,29 +43,52 @@ class CartState extends Equatable {
 class CartCubit extends Cubit<CartState> {
   CartCubit() : super(const CartState());
 
-  void addDonut(Donut donut, {int quantity = 1}) {
-    if (quantity <= 0) return;
+  final Map<String, int> _availableQuantities = {};
 
+  bool addDonut(Donut donut, {int quantity = 1}) {
     final updated = List<CartItem>.from(state.items);
     final index = updated.indexWhere(
       (item) => item.donut.donutId == donut.donutId,
     );
+    final current = index >= 0 ? updated[index] : null;
+    final cachedAvailability = _availableQuantities[donut.donutId];
+    final availableQuantity =
+        cachedAvailability ??
+        (current == null
+            ? donut.availableQuantity
+            : current.donut.availableQuantity < donut.availableQuantity
+            ? current.donut.availableQuantity
+            : donut.availableQuantity);
+    final effectiveDonut = _withAvailability(donut, availableQuantity);
+    if (quantity <= 0 || quantity > availableQuantity) return false;
 
-    if (index >= 0) {
-      final current = updated[index];
-      updated[index] = current.copyWith(quantity: current.quantity + quantity);
+    if (current != null) {
+      final updatedQuantity = current.quantity + quantity;
+      if (updatedQuantity > availableQuantity) return false;
+      updated[index] = current.copyWith(
+        donut: effectiveDonut,
+        quantity: updatedQuantity,
+      );
     } else {
-      updated.add(CartItem(donut: donut, quantity: quantity));
+      updated.add(CartItem(donut: effectiveDonut, quantity: quantity));
     }
 
     emit(CartState(items: updated));
+    return true;
   }
 
-  void updateQuantity(String donutId, int quantity) {
+  bool updateQuantity(String donutId, int quantity) {
     if (quantity <= 0) {
       removeDonut(donutId);
-      return;
+      return true;
     }
+
+    final matchingItems = state.items.where(
+      (item) => item.donut.donutId == donutId,
+    );
+    if (matchingItems.isEmpty) return false;
+    final item = matchingItems.first;
+    if (quantity > item.donut.availableQuantity) return false;
 
     final updated = state.items
         .map(
@@ -73,7 +99,42 @@ class CartCubit extends Cubit<CartState> {
         .toList();
 
     emit(CartState(items: updated));
+    return true;
   }
+
+  void updateAvailability(List<Donut> donuts) {
+    final latestById = {for (final donut in donuts) donut.donutId: donut};
+    for (final donut in donuts) {
+      _availableQuantities[donut.donutId] = donut.availableQuantity;
+    }
+
+    var changed = false;
+    final updated = state.items.map((item) {
+      final latest = latestById[item.donut.donutId];
+      if (latest == null ||
+          latest.availableQuantity == item.donut.availableQuantity) {
+        return item;
+      }
+
+      changed = true;
+      return item.copyWith(donut: latest);
+    }).toList();
+
+    if (changed) emit(CartState(items: updated));
+  }
+
+  Donut _withAvailability(Donut donut, int availableQuantity) => Donut(
+    donutId: donut.donutId,
+    picture: donut.picture,
+    isFilled: donut.isFilled,
+    isGlazed: donut.isGlazed,
+    name: donut.name,
+    description: donut.description,
+    price: donut.price,
+    discount: donut.discount,
+    availableQuantity: availableQuantity,
+    macros: donut.macros,
+  );
 
   void removeDonut(String donutId) {
     final updated = state.items

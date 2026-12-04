@@ -46,6 +46,7 @@ public sealed class InventoryStockEntity
     public int? Protein { get; set; }
     public int? Fat { get; set; }
     public int? Carbs { get; set; }
+    public int InitialQuantity { get; set; }
     public int AvailableQuantity { get; set; }
     public int ReservedQuantity { get; set; }
     public bool SimulateTransientFailure { get; set; }

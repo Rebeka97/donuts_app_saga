@@ -23,6 +23,11 @@ class MyAppView extends StatelessWidget {
       theme: AppTheme.light,
       home: BlocBuilder<AuthenticationBloc, AuthenticationState>(
         builder: (context, state) {
+          if (state.status == AuthenticationStatus.unknown) {
+            return const Scaffold(
+              body: Center(child: CircularProgressIndicator()),
+            );
+          }
           if (state.status != AuthenticationStatus.authenticated) {
             return const WelcomeScreen();
           }
@@ -36,9 +41,7 @@ class MyAppView extends StatelessWidget {
               BlocProvider(
                 create: (_) => GetDonutBloc(donutRepository)..add(GetDonut()),
               ),
-              BlocProvider(
-                create: (_) => CartCubit(),
-              ),
+              BlocProvider(create: (_) => CartCubit()),
             ],
             child: const HomeScreen(),
           );

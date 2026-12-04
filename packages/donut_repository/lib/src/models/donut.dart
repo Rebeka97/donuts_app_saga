@@ -11,6 +11,7 @@ class Donut {
   String description;
   double price;
   double discount;
+  int availableQuantity;
   Macros macros;
 
   Donut({
@@ -22,6 +23,7 @@ class Donut {
     required this.description,
     required this.price,
     required this.discount,
+    this.availableQuantity = 100,
     required this.macros,
   });
 
@@ -35,6 +37,7 @@ class Donut {
       description: description,
       price: price,
       discount: discount,
+      availableQuantity: availableQuantity,
       macros: macros,
     );
   }
@@ -49,6 +52,7 @@ class Donut {
       description: entity.description,
       price: entity.price,
       discount: entity.discount,
+      availableQuantity: entity.availableQuantity,
       macros: entity.macros,
     );
   }

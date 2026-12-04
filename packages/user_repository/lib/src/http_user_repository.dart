@@ -2,20 +2,23 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'models/user.dart';
 import 'user_repo.dart';
 
 class HttpUserRepository implements UserRepository {
+  static const _tokenPreferenceKey = 'auth_session_token';
+  static const _userPreferenceKey = 'auth_session_user';
+  static const _expiryPreferenceKey = 'auth_session_expires_at';
+
   HttpUserRepository({
     required String baseUrl,
     http.Client? httpClient,
   })  : _baseUrl = baseUrl.endsWith('/')
             ? baseUrl.substring(0, baseUrl.length - 1)
-            : baseUrl,
-        _httpClient = httpClient ?? http.Client() {
-    _userController.add(MyUser.empty);
-  }
+        : baseUrl,
+    _httpClient = httpClient ?? http.Client();
 
   final String _baseUrl;
   final http.Client _httpClient;
@@ -23,12 +26,90 @@ class HttpUserRepository implements UserRepository {
       StreamController<MyUser>.broadcast();
 
   String? _token;
+  DateTime? _tokenExpiresAt;
   MyUser _currentUser = MyUser.empty;
+  Future<void>? _restoreFuture;
 
   @override
   Stream<MyUser> get user async* {
+    await (_restoreFuture ??= _restoreSavedSession());
     yield _currentUser;
     yield* _userController.stream;
+  }
+
+  Future<void> _restoreSavedSession() async {
+    final preferences = await SharedPreferences.getInstance();
+    final token = preferences.getString(_tokenPreferenceKey);
+    final userJson = preferences.getString(_userPreferenceKey);
+    final expiryJson = preferences.getString(_expiryPreferenceKey);
+    if (token == null || token.isEmpty || userJson == null) {
+      await _clearPersistedSession(preferences);
+      return;
+    }
+
+    try {
+      final expiresAt = expiryJson == null ? null : DateTime.tryParse(expiryJson);
+      if (expiryJson != null &&
+          (expiresAt == null || !expiresAt.isAfter(DateTime.now()))) {
+        await _clearPersistedSession(preferences);
+        return;
+      }
+
+      final decoded = jsonDecode(userJson);
+      if (decoded is! Map<String, dynamic>) {
+        await _clearPersistedSession(preferences);
+        return;
+      }
+
+      final user = _parseUser(decoded);
+      if (user.userId.isEmpty || user.email.isEmpty) {
+        await _clearPersistedSession(preferences);
+        return;
+      }
+
+      _token = token;
+      _tokenExpiresAt = expiresAt;
+      _currentUser = user;
+    } on FormatException {
+      await _clearPersistedSession(preferences);
+    }
+  }
+
+  Future<void> _persistSession(MyUser user) async {
+    final token = _token;
+    if (token == null || token.isEmpty) {
+      throw StateError('The authentication server did not return a session token.');
+    }
+
+    final preferences = await SharedPreferences.getInstance();
+    await preferences.setString(
+      _userPreferenceKey,
+      jsonEncode({
+        'userId': user.userId,
+        'email': user.email,
+        'name': user.name,
+        'hasActiveCart': user.hasActiveCart,
+      }),
+    );
+    await preferences.setString(_tokenPreferenceKey, token);
+    final expiresAt = _tokenExpiresAt;
+    if (expiresAt == null) {
+      await preferences.remove(_expiryPreferenceKey);
+    } else {
+      await preferences.setString(
+        _expiryPreferenceKey,
+        expiresAt.toUtc().toIso8601String(),
+      );
+    }
+  }
+
+  Future<void> _clearPersistedSession([
+    SharedPreferences? preferences,
+  ]) async {
+    final storage = preferences ?? await SharedPreferences.getInstance();
+    await storage.remove(_tokenPreferenceKey);
+    await storage.remove(_userPreferenceKey);
+    await storage.remove(_expiryPreferenceKey);
   }
 
   void _emitUser(MyUser user) {
@@ -65,6 +146,11 @@ class HttpUserRepository implements UserRepository {
   String? _extractToken(Map<String, dynamic> json) {
     final token = json['token'] ?? json['accessToken'] ?? json['jwt'];
     return token?.toString();
+  }
+
+  DateTime? _extractExpiry(Map<String, dynamic> json) {
+    final value = json['expiresAt'];
+    return value is String ? DateTime.tryParse(value) : null;
   }
 
   String _extractErrorMessage(http.Response response, String fallback) {
@@ -105,6 +191,7 @@ class HttpUserRepository implements UserRepository {
         : <String, dynamic>{};
 
     _token = _extractToken(body);
+    _tokenExpiresAt = _extractExpiry(body);
 
     final createdUser = _parseUser(
       body,
@@ -119,6 +206,7 @@ class HttpUserRepository implements UserRepository {
       hasActiveCart: createdUser.hasActiveCart,
     );
 
+    await _persistSession(resolvedUser);
     _emitUser(resolvedUser);
     return resolvedUser;
   }
@@ -143,6 +231,7 @@ class HttpUserRepository implements UserRepository {
 
     if (response.statusCode == 404 || response.statusCode == 405) {
       // Ha az AuthService nem támogat külön profilfrissítést, az aktuális usert frissítjük
+      await _persistSession(user);
       _emitUser(user);
       return;
     }
@@ -154,11 +243,18 @@ class HttpUserRepository implements UserRepository {
     if (response.body.isNotEmpty) {
       final decoded = jsonDecode(response.body);
       if (decoded is Map<String, dynamic>) {
-        _emitUser(_parseUser(decoded, fallbackEmail: user.email, fallbackName: user.name));
+        final updatedUser = _parseUser(
+          decoded,
+          fallbackEmail: user.email,
+          fallbackName: user.name,
+        );
+        await _persistSession(updatedUser);
+        _emitUser(updatedUser);
         return;
       }
     }
 
+    await _persistSession(user);
     _emitUser(user);
   }
 
@@ -182,14 +278,34 @@ class HttpUserRepository implements UserRepository {
         : <String, dynamic>{};
 
     _token = _extractToken(body);
+    _tokenExpiresAt = _extractExpiry(body);
     final signedInUser = _parseUser(body, fallbackEmail: email.trim());
+    await _persistSession(signedInUser);
     _emitUser(signedInUser);
   }
 
   @override
   Future<void> logOut() async {
-    _token = null;
-    _emitUser(MyUser.empty);
+    final token = _token;
+    try {
+      if (token != null && token.isNotEmpty) {
+        final response = await _httpClient.post(
+          Uri.parse('$_baseUrl/auth/logout'),
+          headers: _headers(authorized: true),
+        );
+        if ((response.statusCode < 200 || response.statusCode >= 300) &&
+            response.statusCode != 401) {
+          throw Exception(
+            _extractErrorMessage(response, 'Kijelentkezés sikertelen'),
+          );
+        }
+      }
+    } finally {
+      _token = null;
+      _tokenExpiresAt = null;
+      await _clearPersistedSession();
+      _emitUser(MyUser.empty);
+    }
   }
 
   Future<void> dispose() async {
