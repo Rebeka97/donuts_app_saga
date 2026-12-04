@@ -15,6 +15,8 @@ services.
   <img width="340" alt="Donut Delivery app screen" src="https://github.com/user-attachments/assets/bf545d24-d698-4746-a967-e4ad502285e9" />
   &nbsp;&nbsp;
   <img width="340" alt="Donut Delivery app screen" src="https://github.com/user-attachments/assets/4fc90a75-0565-4767-966e-bfa8124ff33e" />
+  &nbsp;&nbsp;
+  <img width="700" alt="image" src="https://github.com/user-attachments/assets/ca413fc4-490d-49cb-a9c1-2783e3334717" />
 </p>
 
 ## What the app does
