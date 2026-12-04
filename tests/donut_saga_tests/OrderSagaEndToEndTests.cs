@@ -59,6 +59,16 @@ public sealed class OrderSagaEndToEndTests
         Assert.Equal(80, Assert.Single(stock!, item => item.Name == "Blood Orange Blaze").InitialQuantity);
         Assert.Equal(80, Assert.Single(stock!, item => item.Name == "Blood Orange Blaze").AvailableQuantity);
         Assert.Equal(100, Assert.Single(stock!, item => item.Name == "Blueberry Cloud").AvailableQuantity);
+        Assert.All(stock!, item =>
+        {
+            Assert.NotNull(item.Macros.Calories);
+            Assert.NotNull(item.Macros.Protein);
+            Assert.NotNull(item.Macros.Carbs);
+            Assert.NotNull(item.Macros.Fat);
+        });
+        Assert.Equal(
+            new DonutMacros(375, 16, 144, 216),
+            Assert.Single(stock!, item => item.Name == "Blood Orange Blaze").Macros);
     }
 
     [Fact]
@@ -106,6 +116,16 @@ public sealed class OrderSagaEndToEndTests
             Assert.Equal(100, stock.InitialQuantity);
             Assert.Equal(97, stock.AvailableQuantity);
             Assert.Equal(3, stock.ReservedQuantity);
+            Assert.Equal(new DonutMacros(375, 16, 144, 216), stock.Macros);
+
+            await using var upgradedDatabase = new InventoryDbContext(databaseOptions);
+            var upgradedStock = await upgradedDatabase.StockItems.SingleAsync();
+            Assert.Equal(375, upgradedStock.Calories);
+            Assert.Equal(16, upgradedStock.Protein);
+            Assert.Equal(144, upgradedStock.Fat);
+            Assert.Equal(216, upgradedStock.Carbs);
+            Assert.Equal(97, upgradedStock.AvailableQuantity);
+            Assert.Equal(3, upgradedStock.ReservedQuantity);
         }
         finally
         {
