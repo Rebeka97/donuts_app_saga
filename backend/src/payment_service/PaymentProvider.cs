@@ -215,16 +215,60 @@ public sealed class StripeTestPaymentProvider : IPaymentProvider
     {
         try
         {
-            using var request = new HttpRequestMessage(
-                HttpMethod.Post,
-                $"v1/payment_intents/{Uri.EscapeDataString(externalTransactionId)}/cancel");
-            AddAuthentication(request);
-            request.Headers.Add("Idempotency-Key", idempotencyKey);
-            using var response = await _httpClient.SendAsync(request, cancellationToken);
-            var body = await response.Content.ReadFromJsonAsync<StripePaymentIntent>(
+            using var inquiry = new HttpRequestMessage(
+                HttpMethod.Get,
+                $"v1/payment_intents/{Uri.EscapeDataString(externalTransactionId)}");
+            AddAuthentication(inquiry);
+            using var inquiryResponse = await _httpClient.SendAsync(inquiry, cancellationToken);
+            var intent = await inquiryResponse.Content.ReadFromJsonAsync<StripePaymentIntent>(
                 JsonOptions,
                 cancellationToken);
-            return MapResponse(response.StatusCode, body);
+            var status = MapResponse(inquiryResponse.StatusCode, intent);
+            if (status.Status == PaymentStatus.PendingReconciliation &&
+                intent?.Status == "processing")
+                return status;
+            if (status.Status == PaymentStatus.Failed)
+                return status;
+            if (status.Status == PaymentStatus.Cancelled)
+                return status;
+
+            if (status.Status == PaymentStatus.Succeeded)
+            {
+                using var refund = new HttpRequestMessage(HttpMethod.Post, "v1/refunds");
+                AddAuthentication(refund);
+                refund.Headers.Add("Idempotency-Key", idempotencyKey);
+                refund.Content = new FormUrlEncodedContent(new Dictionary<string, string>
+                {
+                    ["payment_intent"] = externalTransactionId
+                });
+                using var refundResponse = await _httpClient.SendAsync(refund, cancellationToken);
+                var refundBody = await refundResponse.Content.ReadFromJsonAsync<StripeRefund>(
+                    JsonOptions,
+                    cancellationToken);
+                if (refundBody?.Status == "succeeded" &&
+                    (int)refundResponse.StatusCode is >= 200 and < 300)
+                {
+                    return new PaymentProviderResult(
+                        externalTransactionId,
+                        PaymentStatus.Cancelled,
+                        null,
+                        "Stripe refund was confirmed.");
+                }
+
+                return UnknownOutcome(
+                    $"Stripe refund could not be confirmed (HTTP {(int)refundResponse.StatusCode}).");
+            }
+
+            using var cancel = new HttpRequestMessage(
+                HttpMethod.Post,
+                $"v1/payment_intents/{Uri.EscapeDataString(externalTransactionId)}/cancel");
+            AddAuthentication(cancel);
+            cancel.Headers.Add("Idempotency-Key", idempotencyKey);
+            using var cancelResponse = await _httpClient.SendAsync(cancel, cancellationToken);
+            var cancelBody = await cancelResponse.Content.ReadFromJsonAsync<StripePaymentIntent>(
+                JsonOptions,
+                cancellationToken);
+            return MapResponse(cancelResponse.StatusCode, cancelBody);
         }
         catch (HttpRequestException exception)
         {
@@ -281,7 +325,7 @@ public sealed class StripeTestPaymentProvider : IPaymentProvider
                     PaymentStatus.Failed,
                     ErrorKind.PermanentBusinessError,
                     response.LastPaymentError?.Message ?? "Stripe declined the test payment."),
-            "requires_action" or "processing" or "requires_confirmation" =>
+            "requires_action" or "processing" or "requires_confirmation" or "requires_capture" =>
                 new PaymentProviderResult(
                     transactionId,
                     PaymentStatus.PendingReconciliation,
@@ -306,6 +350,8 @@ public sealed class StripeTestPaymentProvider : IPaymentProvider
         string Id,
         string Status,
         StripeError? LastPaymentError);
+
+    private sealed record StripeRefund(string Id, string Status);
 
     private sealed record StripeError(string Message);
 }

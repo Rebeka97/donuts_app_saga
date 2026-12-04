@@ -54,9 +54,13 @@ Only a Stripe **test-mode** secret should be used, supplied through the
 environment rather than committed to source control. The provider creates and
 confirms PaymentIntents with an idempotency key, supports status inquiry and
 best-effort cancellation, and uses HTTP retry/circuit-breaker resilience.
-Unknown outcomes remain pending until the reconciliation worker confirms a
-final provider status. This sample does not move real funds or represent a
-production-ready payment integration.
+When an outcome is unknown, OrderService requests payment cancellation as a
+best-effort Saga compensation. PaymentService persists that request, then the
+reconciliation worker checks the provider and cancels an unsettled payment or
+refunds a confirmed successful one before releasing inventory. If cancellation
+cannot be confirmed, the Saga remains in `NeedsAttention` for an operator.
+This sample does not move real funds or represent a production-ready payment
+integration.
 
 Useful operations endpoints:
 

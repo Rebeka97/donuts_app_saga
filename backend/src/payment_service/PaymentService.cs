@@ -23,7 +23,8 @@ public sealed record PaymentRecord(
     ErrorKind? ErrorKind,
     string? FailureReason,
     DateTimeOffset ProcessedAt,
-    int RetryCount = 0)
+    int RetryCount = 0,
+    bool CancelRequested = false)
 {
     public PaymentStatus Status { get; set; } = Status;
 }
@@ -57,7 +58,8 @@ public sealed class PaymentStore
                 entity.ErrorKind,
                 entity.FailureReason,
                 entity.ProcessedAt,
-                entity.RetryCount);
+                entity.RetryCount,
+                entity.CancelRequested);
         }
     }
 
@@ -91,6 +93,7 @@ public sealed class PaymentStore
         entity.FailureReason = record.FailureReason;
         entity.ProcessedAt = record.ProcessedAt;
         entity.RetryCount = record.RetryCount;
+        entity.CancelRequested = record.CancelRequested;
         if (routingKey is not null && message is not null)
         {
             database.Set<OutboxMessageEntity>().Add(

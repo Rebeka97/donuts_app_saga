@@ -88,7 +88,7 @@ public sealed class OrderSagaEndToEndTests
         Assert.Equal(1, rig.PaymentProcessAttempts);
         Assert.Equal(0, rig.InventoryReleaseAttempts);
 
-        var payment = Assert.Single(await rig.GetPaymentsAsync());
+        var payment = await rig.WaitForPaymentAsync(record => record.CancelRequested);
         Assert.Equal(PaymentStatus.PendingReconciliation, payment.Status);
 
         var currentStock = await rig.GetDonutAsync();
@@ -118,12 +118,12 @@ public sealed class OrderSagaEndToEndTests
     }
 
     [Fact]
-    public async Task Unknown_payment_outcome_can_be_reconciled_to_success()
+    public async Task Unknown_payment_outcome_with_pending_cancel_cannot_be_resolved_as_success()
     {
         using var rig = new SagaTestRig(PaymentSimulation.UnknownOutcome);
         var donut = await rig.GetDonutAsync();
         var saga = await rig.PlaceOrderAsync(donut);
-        var payment = Assert.Single(await rig.GetPaymentsAsync());
+        var payment = await rig.WaitForPaymentAsync(record => record.CancelRequested);
 
         Assert.Equal(SagaState.NeedsAttention, saga.State);
         var incidents = await rig.OrderClient.GetFromJsonAsync<OperatorIncidentResponse[]>(
@@ -141,17 +141,13 @@ public sealed class OrderSagaEndToEndTests
                 payment.IdempotencyKey,
                 PaymentStatus.Succeeded,
                 "Provider inquiry confirmed success."));
-        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-
-        var completed = await rig.WaitForOrderAsync(saga.OrderId, SagaState.Completed);
-        Assert.Contains(completed.AuditTrail, entry =>
-            entry.EventType == nameof(PaymentCompletedEvent));
-        var openIncidents = await rig.OrderClient.GetFromJsonAsync<OperatorIncidentResponse[]>(
-            "/orders/operations/incidents");
-        Assert.Empty(openIncidents!);
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        var stillNeedsAttention = await rig.OrderClient.GetFromJsonAsync<OrderSagaSnapshot>(
+            $"/orders/{saga.OrderId}");
+        Assert.Equal(SagaState.NeedsAttention, stillNeedsAttention!.State);
         var reconciledPayment = await rig.PaymentClient.GetFromJsonAsync<PaymentRecord>(
             $"/payments/{Uri.EscapeDataString(payment.IdempotencyKey)}");
-        Assert.Equal(PaymentStatus.Succeeded, reconciledPayment!.Status);
+        Assert.Equal(PaymentStatus.PendingReconciliation, reconciledPayment!.Status);
     }
 
     [Fact]
@@ -177,6 +173,136 @@ public sealed class OrderSagaEndToEndTests
         Assert.Equal(50, currentStock.AvailableQuantity);
         Assert.Equal(0, currentStock.ReservedQuantity);
     }
+
+    [Fact]
+    public async Task Unknown_payment_outcome_is_cancelled_automatically_when_provider_confirms_success()
+    {
+        var provider = new SuccessfulInquiryPaymentProvider();
+        using var rig = new SagaTestRig(
+            PaymentSimulation.UnknownOutcome,
+            paymentProvider: provider);
+        var donut = await rig.GetDonutAsync();
+
+        var acceptedSaga = await rig.PlaceOrderAsync(donut);
+        var saga = await rig.WaitForOrderAsync(acceptedSaga.OrderId, SagaState.Cancelled);
+
+        Assert.Equal(SagaState.Cancelled, saga.State);
+        Assert.Equal(1, provider.InquiryAttempts);
+        Assert.Equal(1, provider.CancellationAttempts);
+        Assert.Contains(saga.AuditTrail, entry =>
+            entry.EventType == nameof(PaymentCancelledEvent));
+        var payment = await rig.WaitForPaymentAsync(record =>
+            record.Status == PaymentStatus.Cancelled);
+        Assert.Equal(PaymentStatus.Cancelled, payment.Status);
+        Assert.True(payment.CancelRequested);
+
+        var currentStock = await rig.GetDonutAsync();
+        Assert.Equal(50, currentStock.AvailableQuantity);
+        Assert.Equal(0, currentStock.ReservedQuantity);
+    }
+
+    [Fact]
+    public async Task Missing_payment_record_does_not_confirm_best_effort_cancellation()
+    {
+        using var rig = new SagaTestRig(PaymentSimulation.None);
+        var now = DateTimeOffset.UtcNow;
+        var orderId = Guid.NewGuid();
+        var sagaId = Guid.NewGuid();
+        var cancel = new MessageEnvelope<CancelPaymentPayload>(
+            Guid.NewGuid(),
+            sagaId,
+            now,
+            now.AddMinutes(1),
+            $"cancel:pay:{sagaId}",
+            0,
+            new CancelPaymentPayload(
+                orderId,
+                $"pay:{sagaId}",
+                "Best-effort compensation",
+                IsBestEffort: true));
+
+        using var response = await rig.PaymentClient.PostAsJsonAsync(
+            "/payments/commands/cancel",
+            cancel);
+        var result = await response.Content.ReadFromJsonAsync<PaymentCancelledEvent>();
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.False(result!.Succeeded);
+        Assert.Contains("cannot be confirmed", result.Note);
+        Assert.Empty(await rig.GetPaymentsAsync());
+    }
+
+    [Fact]
+    public async Task Stripe_cancellation_refunds_a_confirmed_payment_with_its_own_idempotency_key()
+    {
+        var handler = new SequenceHttpMessageHandler(
+            JsonResponse(HttpStatusCode.OK, new { id = "pi_confirmed", status = "succeeded" }),
+            JsonResponse(HttpStatusCode.OK, new { id = "re_confirmed", status = "succeeded" }));
+        var provider = CreateStripeProvider(handler);
+
+        var result = await provider.CancelAsync(
+            "pi_confirmed",
+            "cancel:pay:test",
+            CancellationToken.None);
+
+        Assert.Equal(PaymentStatus.Cancelled, result.Status);
+        Assert.Collection(
+            handler.Requests,
+            inquiry =>
+            {
+                Assert.Equal(HttpMethod.Get, inquiry.Method);
+                Assert.Equal("/v1/payment_intents/pi_confirmed", inquiry.Path);
+            },
+            refund =>
+            {
+                Assert.Equal(HttpMethod.Post, refund.Method);
+                Assert.Equal("/v1/refunds", refund.Path);
+                Assert.Equal("cancel:pay:test", refund.IdempotencyKey);
+                Assert.Contains("payment_intent=pi_confirmed", refund.Body);
+            });
+    }
+
+    [Fact]
+    public async Task Stripe_cancellation_cancels_an_uncaptured_payment_intent()
+    {
+        var handler = new SequenceHttpMessageHandler(
+            JsonResponse(HttpStatusCode.OK, new { id = "pi_uncaptured", status = "requires_capture" }),
+            JsonResponse(HttpStatusCode.OK, new { id = "pi_uncaptured", status = "canceled" }));
+        var provider = CreateStripeProvider(handler);
+
+        var result = await provider.CancelAsync(
+            "pi_uncaptured",
+            "cancel:pay:test",
+            CancellationToken.None);
+
+        Assert.Equal(PaymentStatus.Cancelled, result.Status);
+        Assert.Collection(
+            handler.Requests,
+            inquiry =>
+            {
+                Assert.Equal(HttpMethod.Get, inquiry.Method);
+                Assert.Equal("/v1/payment_intents/pi_uncaptured", inquiry.Path);
+            },
+            cancel =>
+            {
+                Assert.Equal(HttpMethod.Post, cancel.Method);
+                Assert.Equal("/v1/payment_intents/pi_uncaptured/cancel", cancel.Path);
+                Assert.Equal("cancel:pay:test", cancel.IdempotencyKey);
+            });
+    }
+
+    private static StripeTestPaymentProvider CreateStripeProvider(HttpMessageHandler handler)
+    {
+        var options = Microsoft.Extensions.Options.Options.Create(new PaymentProviderOptions
+        {
+            Type = "Stripe",
+            Stripe = new StripePaymentProviderOptions { SecretKey = "sk_test_example" }
+        });
+        return new StripeTestPaymentProvider(new HttpClient(handler), options);
+    }
+
+    private static HttpResponseMessage JsonResponse(HttpStatusCode status, object body) =>
+        new(status) { Content = JsonContent.Create(body) };
 
     [Fact]
     public async Task Expired_payment_command_is_not_processed()
@@ -387,7 +513,8 @@ internal sealed class SagaTestRig : IDisposable
         PaymentSimulation paymentSimulation,
         int maxRetries = 0,
         bool failInventoryRelease = false,
-        bool dropInitialInventoryReserve = false)
+        bool dropInitialInventoryReserve = false,
+        IPaymentProvider? paymentProvider = null)
     {
         _databaseDirectory = Path.Combine(
             Path.GetTempPath(),
@@ -418,7 +545,8 @@ internal sealed class SagaTestRig : IDisposable
         _paymentFactory = new PaymentApplicationFactory(
             Path.Combine(_databaseDirectory, "payments.db"),
             _transport,
-            maxRetries);
+            maxRetries,
+            paymentProvider);
         _inventoryClient = _inventoryFactory.CreateClient();
         _paymentClient = _paymentFactory.CreateClient();
 
@@ -531,6 +659,22 @@ internal sealed class SagaTestRig : IDisposable
         return payments ?? [];
     }
 
+    public async Task<PaymentRecord> WaitForPaymentAsync(Func<PaymentRecord, bool> predicate)
+    {
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(15);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            var payments = await GetPaymentsAsync();
+            var matching = payments.FirstOrDefault(predicate);
+            if (matching is not null)
+                return matching;
+
+            await Task.Delay(25);
+        }
+
+        throw new TimeoutException("Payment did not reach the expected state.");
+    }
+
     public async Task<OrderSagaSnapshot> WaitForOrderAsync(Guid orderId, SagaState expectedState)
     {
         var deadline = DateTimeOffset.UtcNow.AddSeconds(15);
@@ -634,7 +778,8 @@ internal sealed class InventoryApplicationFactory(
 internal sealed class PaymentApplicationFactory(
     string databasePath,
     InMemoryEventTransport transport,
-    int maxRetries)
+    int maxRetries,
+    IPaymentProvider? paymentProvider)
     : WebApplicationFactory<PaymentService.IntegrationTestMarker>
 {
     protected override void ConfigureWebHost(IWebHostBuilder builder)
@@ -654,10 +799,87 @@ internal sealed class PaymentApplicationFactory(
                 options.UseSqlite($"Data Source={databasePath}"));
             services.RemoveAll<IEventTransport>();
             services.AddSingleton<IEventTransport>(transport);
+            if (paymentProvider is not null)
+            {
+                services.RemoveAll<IPaymentProvider>();
+                services.AddSingleton(paymentProvider);
+            }
             services.Configure<RabbitMqOptions>(options => options.OutboxPollIntervalMs = 10);
         });
     }
 }
+
+internal sealed class SuccessfulInquiryPaymentProvider : IPaymentProvider
+{
+    public int InquiryAttempts { get; private set; }
+    public int CancellationAttempts { get; private set; }
+
+    public Task<PaymentProviderResult> ProcessAsync(
+        decimal amount,
+        string currency,
+        string idempotencyKey,
+        CancellationToken cancellationToken) =>
+        throw new NotSupportedException("The test simulates an unknown initial outcome.");
+
+    public Task<PaymentProviderResult?> GetStatusAsync(
+        string? externalTransactionId,
+        string idempotencyKey,
+        decimal amount,
+        string currency,
+        CancellationToken cancellationToken)
+    {
+        InquiryAttempts++;
+        return Task.FromResult<PaymentProviderResult?>(new PaymentProviderResult(
+            "psp-confirmed-success",
+            PaymentStatus.Succeeded,
+            null,
+            null));
+    }
+
+    public Task<PaymentProviderResult> CancelAsync(
+        string externalTransactionId,
+        string idempotencyKey,
+        CancellationToken cancellationToken)
+    {
+        CancellationAttempts++;
+        Assert.StartsWith("cancel:", idempotencyKey);
+        return Task.FromResult(new PaymentProviderResult(
+            externalTransactionId,
+            PaymentStatus.Cancelled,
+            null,
+            null));
+    }
+}
+
+internal sealed class SequenceHttpMessageHandler(params HttpResponseMessage[] responses)
+    : HttpMessageHandler
+{
+    private readonly Queue<HttpResponseMessage> _responses = new(responses);
+    public List<CapturedHttpRequest> Requests { get; } = [];
+
+    protected override async Task<HttpResponseMessage> SendAsync(
+        HttpRequestMessage request,
+        CancellationToken cancellationToken)
+    {
+        var body = request.Content is null
+            ? string.Empty
+            : await request.Content.ReadAsStringAsync(cancellationToken);
+        Requests.Add(new CapturedHttpRequest(
+            request.Method,
+            request.RequestUri!.PathAndQuery,
+            request.Headers.TryGetValues("Idempotency-Key", out var values)
+                ? values.Single()
+                : null,
+            body));
+        return _responses.Dequeue();
+    }
+}
+
+internal sealed record CapturedHttpRequest(
+    HttpMethod Method,
+    string Path,
+    string? IdempotencyKey,
+    string Body);
 
 internal sealed class OrderApplicationFactory(
     string databasePath,

@@ -22,6 +22,7 @@ public sealed class PaymentDbContext(DbContextOptions<PaymentDbContext> options)
             entity.Property(payment => payment.ErrorKind).HasConversion<int?>();
             entity.Property(payment => payment.FailureReason);
             entity.Property(payment => payment.RetryCount);
+            entity.Property(payment => payment.CancelRequested);
         });
     }
 }
@@ -39,4 +40,5 @@ public sealed class PaymentRecordEntity
     public string? FailureReason { get; set; }
     public DateTimeOffset ProcessedAt { get; set; }
     public int RetryCount { get; set; }
+    public bool CancelRequested { get; set; }
 }

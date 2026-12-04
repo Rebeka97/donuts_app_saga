@@ -217,7 +217,10 @@ public sealed class OrderSagaEngine
                     SagaState.InventoryReserved,
                     nameof(PaymentFailedEvent),
                     evt.Reason,
-                    now);
+                    now,
+                    evt.WasUnknownOutcome
+                        ? CreatePaymentCancellationCommand(saga, evt.Reason, now)
+                        : null);
                 return null;
             }
 
@@ -542,8 +545,21 @@ public sealed class OrderSagaEngine
         SagaState previousState,
         string incidentType,
         string details,
-        DateTimeOffset now)
+        DateTimeOffset now,
+        OutboxMessageEntity? additionalOutboxMessage = null)
     {
+        var attentionEvent = OutboxMessage.Create(
+            SagaRoutingKeys.SagaNeedsAttention,
+            new SagaNeedsAttentionEvent(
+                saga.OrderId,
+                saga.SagaId,
+                previousState,
+                details,
+                now),
+            now);
+        var outboxMessages = additionalOutboxMessage is null
+            ? new[] { attentionEvent }
+            : new[] { attentionEvent, additionalOutboxMessage };
         _store.SaveWithIncident(
             saga,
             new OperatorIncidentEntity
@@ -555,15 +571,27 @@ public sealed class OrderSagaEngine
                 Details = details,
                 CreatedAt = now
             },
-            OutboxMessage.Create(
-                SagaRoutingKeys.SagaNeedsAttention,
-                new SagaNeedsAttentionEvent(
-                    saga.OrderId,
-                    saga.SagaId,
-                    previousState,
-                    details,
-                    now),
-                now));
+            outboxMessages);
+    }
+
+    private OutboxMessageEntity CreatePaymentCancellationCommand(
+        OrderSagaRecord saga,
+        string reason,
+        DateTimeOffset now)
+    {
+        var command = new MessageEnvelope<CancelPaymentPayload>(
+            MessageId: Guid.NewGuid(),
+            SagaId: saga.SagaId,
+            CreatedAt: now,
+            ExpiresAt: now.AddSeconds(Math.Max(5, _options.DefaultCommandTtlSeconds)),
+            IdempotencyKey: $"cancel-pay:{saga.SagaId}",
+            RetryCount: 0,
+            Payload: new CancelPaymentPayload(
+                saga.OrderId,
+                saga.PaymentIdempotencyKey ?? $"pay:{saga.SagaId}",
+                reason,
+                IsBestEffort: true));
+        return OutboxMessage.Create(SagaRoutingKeys.PaymentCancel, command, now);
     }
 
     private static OutboxMessageEntity? CreateRecoveryCommand(

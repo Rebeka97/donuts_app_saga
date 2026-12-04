@@ -156,11 +156,13 @@ public sealed class PaymentEngine
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(envelope);
-        var now = _timeProvider.GetUtcNow();
         var payload = envelope.Payload;
-
-        if (_store.ByIdempotencyKey.TryGetValue(payload.PaymentIdempotencyKey, out var existing))
+        var key = payload.PaymentIdempotencyKey;
+        var gate = _processingLocks.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken);
+        try
         {
+            var now = _timeProvider.GetUtcNow();
             if (envelope.IsExpired(now))
             {
                 var expired = new PaymentCancelledEvent(
@@ -174,39 +176,55 @@ public sealed class PaymentEngine
                 return expired;
             }
 
-            var providerResult = await GetCancellationResultAsync(
-                existing,
-                payload.PaymentIdempotencyKey,
-                cancellationToken);
-            var succeeded = providerResult.Status is PaymentStatus.Cancelled or PaymentStatus.Failed;
-            var updated = existing with
+            if (!_store.ByIdempotencyKey.TryGetValue(key, out var existing))
             {
-                Status = succeeded ? PaymentStatus.Cancelled : existing.Status,
-                FailureReason = succeeded ? null : providerResult.FailureReason,
+                var missing = new PaymentCancelledEvent(
+                    payload.OrderId,
+                    envelope.SagaId,
+                    Succeeded: false,
+                    BestEffortAccepted: payload.IsBestEffort,
+                    $"No payment record for key '{key}'; cancellation outcome cannot be confirmed.",
+                    now);
+                _store.Enqueue(SagaRoutingKeys.PaymentCancelled, missing, now);
+                return missing;
+            }
+
+            var cancelRequested = existing with
+            {
+                CancelRequested = true,
                 ProcessedAt = now
+            };
+            _store.Save(cancelRequested);
+
+            var providerResult = await GetCancellationResultAsync(
+                cancelRequested,
+                key,
+                cancellationToken);
+            var succeeded = providerResult.Status == PaymentStatus.Cancelled;
+            var updated = cancelRequested with
+            {
+                ExternalTransactionId = providerResult.ExternalTransactionId ??
+                                        cancelRequested.ExternalTransactionId,
+                Status = succeeded ? PaymentStatus.Cancelled : cancelRequested.Status,
+                ErrorKind = succeeded ? null : providerResult.ErrorKind,
+                FailureReason = succeeded ? null : providerResult.FailureReason,
+                ProcessedAt = _timeProvider.GetUtcNow()
             };
             var result = new PaymentCancelledEvent(
                 payload.OrderId,
                 envelope.SagaId,
                 succeeded,
                 payload.IsBestEffort,
-                providerResult.FailureReason ?? $"Provider cancellation status: {providerResult.Status}.",
-                now);
+                providerResult.FailureReason ??
+                    $"Provider cancellation status: {providerResult.Status}.",
+                updated.ProcessedAt);
             _store.Save(updated, SagaRoutingKeys.PaymentCancelled, result);
             return result;
         }
-
-        var noPayment = new PaymentCancelledEvent(
-            payload.OrderId,
-            envelope.SagaId,
-            Succeeded: payload.IsBestEffort && !envelope.IsExpired(now),
-            BestEffortAccepted: payload.IsBestEffort,
-            envelope.IsExpired(now)
-                ? "CancelPaymentCommand expired before execution."
-                : $"No payment record for key '{payload.PaymentIdempotencyKey}'; best-effort cancellation recorded.",
-            now);
-        _store.Enqueue(SagaRoutingKeys.PaymentCancelled, noPayment, now);
-        return noPayment;
+        finally
+        {
+            gate.Release();
+        }
     }
 
     public async Task ReconcilePendingAsync(CancellationToken cancellationToken)
@@ -215,57 +233,129 @@ public sealed class PaymentEngine
             .Where(record => record.Status == PaymentStatus.PendingReconciliation)
             .ToArray();
 
-        foreach (var record in pendingRecords)
+        foreach (var candidate in pendingRecords)
         {
-            var providerResult = await _provider.GetStatusAsync(
-                record.ExternalTransactionId,
-                record.IdempotencyKey,
-                record.Amount,
-                record.Currency,
-                cancellationToken);
-            if (providerResult is null ||
-                providerResult.Status == PaymentStatus.PendingReconciliation)
-                continue;
-
-            var updated = record with
+            var gate = _processingLocks.GetOrAdd(
+                candidate.IdempotencyKey,
+                _ => new SemaphoreSlim(1, 1));
+            await gate.WaitAsync(cancellationToken);
+            try
             {
-                ExternalTransactionId = providerResult.ExternalTransactionId ?? record.ExternalTransactionId,
-                Status = providerResult.Status,
-                ErrorKind = providerResult.ErrorKind,
-                FailureReason = providerResult.FailureReason,
-                ProcessedAt = _timeProvider.GetUtcNow()
-            };
+                if (!_store.ByIdempotencyKey.TryGetValue(candidate.IdempotencyKey, out var record) ||
+                    record.Status != PaymentStatus.PendingReconciliation)
+                    continue;
 
-            if (providerResult.Status == PaymentStatus.Succeeded)
-            {
-                _store.Save(
-                    updated,
-                    SagaRoutingKeys.PaymentCompleted,
-                    new PaymentCompletedEvent(
-                        record.OrderId,
-                        record.SagaId,
-                        updated.ExternalTransactionId,
-                        updated.ProcessedAt));
+                var providerResult = await _provider.GetStatusAsync(
+                    record.ExternalTransactionId,
+                    record.IdempotencyKey,
+                    record.Amount,
+                    record.Currency,
+                    cancellationToken);
+                if (providerResult is null)
+                    continue;
+
+                if (record.CancelRequested)
+                {
+                    PaymentProviderResult cancellationResult;
+                    if (providerResult.Status == PaymentStatus.Succeeded ||
+                        (providerResult.Status == PaymentStatus.PendingReconciliation &&
+                         !string.IsNullOrWhiteSpace(providerResult.ExternalTransactionId) &&
+                         !providerResult.ExternalTransactionId.StartsWith(
+                             "pending:",
+                             StringComparison.Ordinal)))
+                    {
+                        cancellationResult = await _provider.CancelAsync(
+                            providerResult.ExternalTransactionId ?? record.ExternalTransactionId,
+                            $"cancel:{record.IdempotencyKey}",
+                            cancellationToken);
+                    }
+                    else if (providerResult.Status is PaymentStatus.Failed or PaymentStatus.Cancelled)
+                    {
+                        cancellationResult = new PaymentProviderResult(
+                            providerResult.ExternalTransactionId ?? record.ExternalTransactionId,
+                            PaymentStatus.Cancelled,
+                            null,
+                            "Provider confirmed that no payment remains captured.");
+                    }
+                    else
+                    {
+                        continue;
+                    }
+
+                    if (providerResult.Status == PaymentStatus.PendingReconciliation)
+                        continue;
+
+                    if (cancellationResult.Status != PaymentStatus.Cancelled)
+                        continue;
+
+                    var cancelled = record with
+                    {
+                        ExternalTransactionId = cancellationResult.ExternalTransactionId ??
+                                                providerResult.ExternalTransactionId ??
+                                                record.ExternalTransactionId,
+                        Status = PaymentStatus.Cancelled,
+                        ErrorKind = null,
+                        FailureReason = null,
+                        ProcessedAt = _timeProvider.GetUtcNow()
+                    };
+                    _store.Save(
+                        cancelled,
+                        SagaRoutingKeys.PaymentCancelled,
+                        new PaymentCancelledEvent(
+                            record.OrderId,
+                            record.SagaId,
+                            Succeeded: true,
+                            BestEffortAccepted: true,
+                            cancellationResult.FailureReason ?? "Payment cancellation was confirmed during reconciliation.",
+                            cancelled.ProcessedAt));
+                    continue;
+                }
+
+                var updated = record with
+                {
+                    ExternalTransactionId = providerResult.ExternalTransactionId ?? record.ExternalTransactionId,
+                    Status = providerResult.Status,
+                    ErrorKind = providerResult.ErrorKind,
+                    FailureReason = providerResult.FailureReason,
+                    ProcessedAt = _timeProvider.GetUtcNow()
+                };
+
+                if (providerResult.Status == PaymentStatus.Succeeded)
+                {
+                    _store.Save(
+                        updated,
+                        SagaRoutingKeys.PaymentCompleted,
+                        new PaymentCompletedEvent(
+                            record.OrderId,
+                            record.SagaId,
+                            updated.ExternalTransactionId,
+                            updated.ProcessedAt));
+                }
+                else
+                {
+                    _store.Save(
+                        updated,
+                        SagaRoutingKeys.PaymentFailed,
+                        new PaymentFailedEvent(
+                            record.OrderId,
+                            record.SagaId,
+                            providerResult.FailureReason ?? "Payment reconciliation confirmed failure.",
+                            providerResult.ErrorKind ?? ErrorKind.PermanentBusinessError,
+                            WasUnknownOutcome: false,
+                            updated.ProcessedAt));
+                }
             }
-            else
+            finally
             {
-                _store.Save(
-                    updated,
-                    SagaRoutingKeys.PaymentFailed,
-                    new PaymentFailedEvent(
-                        record.OrderId,
-                        record.SagaId,
-                        providerResult.FailureReason ?? "Payment reconciliation confirmed failure.",
-                        providerResult.ErrorKind ?? ErrorKind.PermanentBusinessError,
-                        WasUnknownOutcome: false,
-                        updated.ProcessedAt));
+                gate.Release();
             }
         }
     }
 
-    public bool TryResolveReconciliation(ResolvePaymentReconciliationRequest request, out PaymentRecord? updated)
+    public async Task<PaymentRecord?> ResolveReconciliationAsync(
+        ResolvePaymentReconciliationRequest request,
+        CancellationToken cancellationToken)
     {
-        updated = null;
         if (request.FinalStatus is not (
                 PaymentStatus.Succeeded or
                 PaymentStatus.Failed or
@@ -274,19 +364,26 @@ public sealed class PaymentEngine
                 "FinalStatus must be Succeeded, Failed, or Cancelled.",
                 nameof(request));
 
-        if (!_store.ByIdempotencyKey.TryGetValue(request.IdempotencyKey, out var record))
-            return false;
-        if (record.Status != PaymentStatus.PendingReconciliation)
-            throw new InvalidOperationException(
-                "Only payments with PendingReconciliation status can be manually resolved.");
-
-        lock (_store)
+        var gate = _processingLocks.GetOrAdd(
+            request.IdempotencyKey,
+            _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken);
+        try
         {
+            if (!_store.ByIdempotencyKey.TryGetValue(request.IdempotencyKey, out var record))
+                return null;
+            if (record.Status != PaymentStatus.PendingReconciliation)
+                throw new InvalidOperationException(
+                    "Only payments with PendingReconciliation status can be manually resolved.");
+            if (record.CancelRequested && request.FinalStatus == PaymentStatus.Succeeded)
+                throw new InvalidOperationException(
+                    "Payment cancellation is pending; a successful payment must not be resolved as completed.");
+
             var now = _timeProvider.GetUtcNow();
             ErrorKind? resolvedError = request.FinalStatus == PaymentStatus.Failed
                 ? ErrorKind.PermanentBusinessError
                 : null;
-            updated = record with
+            var updated = record with
             {
                 Status = request.FinalStatus,
                 ErrorKind = resolvedError,
@@ -331,10 +428,15 @@ public sealed class PaymentEngine
                             now));
                     break;
                 default:
-                    return false;
+                    throw new InvalidOperationException(
+                        $"Unsupported reconciliation status {request.FinalStatus}.");
             }
 
-            return true;
+            return updated;
+        }
+        finally
+        {
+            gate.Release();
         }
     }
 
@@ -432,8 +534,7 @@ public sealed class PaymentEngine
                     "Provider confirmed that no payment remains captured.");
             }
 
-            if (inquiry.Status != PaymentStatus.Succeeded ||
-                string.IsNullOrWhiteSpace(inquiry.ExternalTransactionId))
+            if (string.IsNullOrWhiteSpace(inquiry.ExternalTransactionId))
             {
                 return inquiry;
             }
@@ -453,12 +554,21 @@ public sealed class PaymentEngine
     private static bool CanRetry(
         PaymentRecord existing,
         MessageEnvelope<ProcessPaymentPayload> envelope) =>
+        !existing.CancelRequested &&
         existing.Status == PaymentStatus.Failed &&
         existing.ErrorKind == ErrorKind.Transient &&
         envelope.RetryCount > existing.RetryCount;
 
     private static object ToReplayOutcome(PaymentRecord existing, DateTimeOffset now) =>
-        existing.Status switch
+        existing.CancelRequested && existing.Status != PaymentStatus.Cancelled
+            ? new PaymentFailedEvent(
+                existing.OrderId,
+                existing.SagaId,
+                "Payment cancellation is in progress or requires reconciliation.",
+                ErrorKind.Transient,
+                WasUnknownOutcome: true,
+                now)
+            : existing.Status switch
         {
             PaymentStatus.Succeeded => new PaymentCompletedEvent(
                 existing.OrderId,
@@ -472,6 +582,13 @@ public sealed class PaymentEngine
                 ErrorKind.Transient,
                 WasUnknownOutcome: true,
                 now),
+            PaymentStatus.Cancelled => new PaymentCancelledEvent(
+                existing.OrderId,
+                existing.SagaId,
+                Succeeded: true,
+                BestEffortAccepted: true,
+                "Payment cancellation was previously confirmed.",
+                existing.ProcessedAt),
             _ => new PaymentFailedEvent(
                 existing.OrderId,
                 existing.SagaId,

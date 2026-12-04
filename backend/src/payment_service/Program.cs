@@ -55,6 +55,11 @@ await OutboxMessage.EnsureColumnAsync(
     "Payments",
     "RetryCount",
     "INTEGER NOT NULL DEFAULT 0");
+await OutboxMessage.EnsureColumnAsync(
+    paymentsDbFactory,
+    "Payments",
+    "CancelRequested",
+    "INTEGER NOT NULL DEFAULT 0");
 app.Services.GetRequiredService<PaymentStore>();
 
 app.MapGet("/health", () => Results.Ok(new { service = "PaymentService", status = "Healthy" }));
@@ -85,13 +90,15 @@ app.MapPost("/payments/commands/cancel", async (
     return Results.Ok(outcome);
 });
 
-app.MapPost("/payments/reconcile", (
+app.MapPost("/payments/reconcile", async (
     ResolvePaymentReconciliationRequest request,
-    PaymentEngine engine) =>
+    PaymentEngine engine,
+    CancellationToken cancellationToken) =>
 {
     try
     {
-        return engine.TryResolveReconciliation(request, out var record)
+        var record = await engine.ResolveReconciliationAsync(request, cancellationToken);
+        return record is not null
             ? Results.Ok(record)
             : Results.NotFound();
     }
