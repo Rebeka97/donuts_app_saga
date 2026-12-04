@@ -75,6 +75,35 @@ Useful operations endpoints:
 Order history refreshes periodically while the Flutter screen is open and
 provides filters for `NeedsAttention` and `Inconsistent` sagas.
 
+## Operator access and alerts
+
+Order and Payment operator endpoints and Inventory's direct command/test
+endpoints require the same local demo bearer token. Set it in each service's
+PowerShell terminal before starting that service:
+
+```powershell
+$env:Operations__ApiToken = "replace-with-a-local-demo-token"
+```
+
+Send it as `Authorization: Bearer <token>` when calling an operator endpoint.
+If the setting is absent, those endpoints return `503`; a missing or invalid
+token returns `401`. Public catalog, order creation, and order tracking remain available to the
+Flutter client. The token is read from configuration/environment and must not
+be committed to `appsettings.json`. This shared-token check is for local
+evaluation, not production authentication.
+
+When an incident is persisted, OrderService also writes a structured alert to
+its logs: `Warning` for `NeedsAttention` and `Critical` for `Inconsistent`.
+Incidents remain queryable from the operator API and Saga events are published
+through RabbitMQ. This demo does not deliver alerts to an external service.
+
+For example, authenticate PowerShell requests like this:
+
+```powershell
+$headers = @{ Authorization = "Bearer $env:Operations__ApiToken" }
+Invoke-RestMethod http://localhost:5101/orders/operations/attention -Headers $headers
+```
+
 Run the end-to-end scenarios from the repository root:
 
 ```powershell

@@ -8,14 +8,17 @@ public sealed class OrderSagaEngine
     private readonly OrderSagaStore _store;
     private readonly SagaOptions _options;
     private readonly TimeProvider _timeProvider;
+    private readonly ILogger<OrderSagaEngine> _logger;
 
     public OrderSagaEngine(
         OrderSagaStore store,
         IOptions<SagaOptions> options,
+        ILogger<OrderSagaEngine> logger,
         TimeProvider? timeProvider = null)
     {
         _store = store;
         _options = options.Value;
+        _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
@@ -538,6 +541,12 @@ public sealed class OrderSagaEngine
                     details,
                     now),
                 now));
+        _logger.LogCritical(
+            "Saga {SagaId} for order {OrderId} is inconsistent after {EventType}: {Details}",
+            saga.SagaId,
+            saga.OrderId,
+            eventType,
+            details);
     }
 
     private void SaveNeedsAttention(
@@ -572,6 +581,12 @@ public sealed class OrderSagaEngine
                 CreatedAt = now
             },
             outboxMessages);
+        _logger.LogWarning(
+            "Saga {SagaId} for order {OrderId} needs operator attention ({IncidentType}): {Details}",
+            saga.SagaId,
+            saga.OrderId,
+            incidentType,
+            details);
     }
 
     private OutboxMessageEntity CreatePaymentCancellationCommand(

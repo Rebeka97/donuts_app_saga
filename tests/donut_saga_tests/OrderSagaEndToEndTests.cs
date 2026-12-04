@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -21,6 +22,27 @@ namespace DonutSaga.Tests;
 
 public sealed class OrderSagaEndToEndTests
 {
+    [Fact]
+    public async Task Operator_endpoints_require_bearer_token_while_order_reads_remain_public()
+    {
+        using var rig = new SagaTestRig(PaymentSimulation.None);
+        rig.OrderClient.DefaultRequestHeaders.Authorization = null;
+        rig.PaymentClient.DefaultRequestHeaders.Authorization = null;
+        rig.InventoryClient.DefaultRequestHeaders.Authorization = null;
+
+        using var operatorResponse = await rig.OrderClient.GetAsync("/orders/operations/attention");
+        using var publicResponse = await rig.OrderClient.GetAsync("/orders");
+        using var paymentResponse = await rig.PaymentClient.GetAsync("/payments");
+        using var inventoryResponse = await rig.InventoryClient.PostAsJsonAsync(
+            "/inventory/simulate-fault",
+            new StockFaultSimulationRequest(Guid.NewGuid(), SetAvailableQuantity: 0));
+
+        Assert.Equal(HttpStatusCode.Unauthorized, operatorResponse.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, publicResponse.StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, paymentResponse.StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, inventoryResponse.StatusCode);
+    }
+
     [Fact]
     public async Task Out_of_stock_order_is_cancelled_without_charging_or_reserving()
     {
@@ -489,6 +511,8 @@ internal enum PaymentSimulation
 
 internal sealed class SagaTestRig : IDisposable
 {
+    internal const string OperatorToken = "test-operator-token";
+
     private readonly string _databaseDirectory;
     private readonly ILoggerFactory _loggerFactory;
     private readonly InMemoryEventTransport _transport;
@@ -548,13 +572,19 @@ internal sealed class SagaTestRig : IDisposable
             maxRetries,
             paymentProvider);
         _inventoryClient = _inventoryFactory.CreateClient();
+        _inventoryClient.DefaultRequestHeaders.Authorization =
+            new AuthenticationHeaderValue("Bearer", OperatorToken);
         _paymentClient = _paymentFactory.CreateClient();
+        _paymentClient.DefaultRequestHeaders.Authorization =
+            new AuthenticationHeaderValue("Bearer", OperatorToken);
 
         _orderFactory = new OrderApplicationFactory(
             Path.Combine(_databaseDirectory, "orders.db"),
             _transport,
             maxRetries);
         _orderClient = _orderFactory.CreateClient();
+        _orderClient.DefaultRequestHeaders.Authorization =
+            new AuthenticationHeaderValue("Bearer", OperatorToken);
     }
 
     public async Task<DonutStockItem> GetDonutAsync()
@@ -761,6 +791,11 @@ internal sealed class InventoryApplicationFactory(
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         builder.UseEnvironment("Testing");
+        builder.ConfigureAppConfiguration((_, configuration) =>
+            configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Operations:ApiToken"] = SagaTestRig.OperatorToken
+            }));
         builder.ConfigureTestServices(services =>
         {
             services.RemoveAll<IDbContextFactory<InventoryDbContext>>();
@@ -788,7 +823,8 @@ internal sealed class PaymentApplicationFactory(
         builder.ConfigureAppConfiguration((_, configuration) =>
             configuration.AddInMemoryCollection(new Dictionary<string, string?>
             {
-                ["Saga:MaxRetries"] = maxRetries.ToString()
+                ["Saga:MaxRetries"] = maxRetries.ToString(),
+                ["Operations:ApiToken"] = SagaTestRig.OperatorToken
             }));
         builder.ConfigureTestServices(services =>
         {
@@ -897,7 +933,8 @@ internal sealed class OrderApplicationFactory(
                 ["Saga:BaseDelayMs"] = "1",
                 ["Saga:MaxDelayMs"] = "1",
                 ["Saga:WatchdogIntervalSeconds"] = "3600",
-                ["Saga:DefaultCommandTtlSeconds"] = "5"
+                ["Saga:DefaultCommandTtlSeconds"] = "5",
+                ["Operations:ApiToken"] = SagaTestRig.OperatorToken
             }));
         builder.ConfigureTestServices(services =>
         {

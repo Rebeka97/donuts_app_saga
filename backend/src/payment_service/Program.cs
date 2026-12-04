@@ -43,6 +43,9 @@ builder.Services.AddHostedService<PaymentMessageConsumer>();
 builder.Services.AddHostedService<PaymentReconciliationWorker>();
 
 var app = builder.Build();
+var operatorToken = app.Configuration["Operations:ApiToken"];
+if (string.IsNullOrWhiteSpace(operatorToken))
+    app.Logger.LogWarning("Operations:ApiToken is not configured; operator endpoints will return 503.");
 
 var paymentsDbFactory = app.Services.GetRequiredService<IDbContextFactory<PaymentDbContext>>();
 await using (var database = await paymentsDbFactory.CreateDbContextAsync())
@@ -65,12 +68,14 @@ app.Services.GetRequiredService<PaymentStore>();
 app.MapGet("/health", () => Results.Ok(new { service = "PaymentService", status = "Healthy" }));
 
 app.MapGet("/payments", (PaymentStore store) =>
-    Results.Ok(store.ByIdempotencyKey.Values.OrderByDescending(p => p.ProcessedAt)));
+    Results.Ok(store.ByIdempotencyKey.Values.OrderByDescending(p => p.ProcessedAt)))
+    .RequireOperatorToken(operatorToken);
 
 app.MapGet("/payments/{idempotencyKey}", (string idempotencyKey, PaymentStore store) =>
     store.ByIdempotencyKey.TryGetValue(idempotencyKey, out var payment)
         ? Results.Ok(payment)
-        : Results.NotFound());
+        : Results.NotFound())
+    .RequireOperatorToken(operatorToken);
 
 app.MapPost("/payments/commands/process", async (
     MessageEnvelope<ProcessPaymentPayload> command,
@@ -79,7 +84,7 @@ app.MapPost("/payments/commands/process", async (
 {
     var outcome = await engine.HandleProcessPaymentAsync(command, cancellationToken);
     return Results.Ok(outcome);
-});
+}).RequireOperatorToken(operatorToken);
 
 app.MapPost("/payments/commands/cancel", async (
     MessageEnvelope<CancelPaymentPayload> command,
@@ -88,7 +93,7 @@ app.MapPost("/payments/commands/cancel", async (
 {
     var outcome = await engine.HandleCancelPaymentAsync(command, cancellationToken);
     return Results.Ok(outcome);
-});
+}).RequireOperatorToken(operatorToken);
 
 app.MapPost("/payments/reconcile", async (
     ResolvePaymentReconciliationRequest request,
@@ -110,6 +115,6 @@ app.MapPost("/payments/reconcile", async (
     {
         return Results.Conflict(new { error = exception.Message });
     }
-});
+}).RequireOperatorToken(operatorToken);
 
 app.Run();

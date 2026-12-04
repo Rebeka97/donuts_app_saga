@@ -33,6 +33,9 @@ builder.Services.AddCors(options =>
 });
 
 var app = builder.Build();
+var operatorToken = app.Configuration["Operations:ApiToken"];
+if (string.IsNullOrWhiteSpace(operatorToken))
+    app.Logger.LogWarning("Operations:ApiToken is not configured; operator endpoints will return 503.");
 
 await using (var scope = app.Services.CreateAsyncScope())
 {
@@ -114,7 +117,7 @@ app.MapPost("/orders/watchdog/run", (OrderSagaEngine engine) =>
 {
     var affected = engine.RunWatchdogSweep();
     return Results.Ok(new { affectedSagas = affected });
-});
+}).RequireOperatorToken(operatorToken);
 
 app.MapPost("/orders/{orderId:guid}/resolve-attention", (
     Guid orderId,
@@ -131,25 +134,29 @@ app.MapPost("/orders/{orderId:guid}/resolve-attention", (
     {
         return Results.BadRequest(new { error = ex.Message });
     }
-});
+}).RequireOperatorToken(operatorToken);
 
 app.MapGet("/orders/operations/attention", (OrderSagaStore store) =>
     Results.Ok(store.SagasByOrderId.Values
         .Where(saga => saga.State == SagaState.NeedsAttention)
-        .OrderByDescending(saga => saga.UpdatedAt)));
+        .OrderByDescending(saga => saga.UpdatedAt)))
+    .RequireOperatorToken(operatorToken);
 
 app.MapGet("/orders/operations/inconsistent", (OrderSagaStore store) =>
     Results.Ok(store.SagasByOrderId.Values
         .Where(saga => saga.State == SagaState.Inconsistent)
-        .OrderByDescending(saga => saga.UpdatedAt)));
+        .OrderByDescending(saga => saga.UpdatedAt)))
+    .RequireOperatorToken(operatorToken);
 
 app.MapGet("/orders/operations/incidents", (bool? includeResolved, OrderSagaStore store) =>
-    Results.Ok(store.GetOperatorIncidents(includeResolved ?? false)));
+    Results.Ok(store.GetOperatorIncidents(includeResolved ?? false)))
+    .RequireOperatorToken(operatorToken);
 
 app.MapGet("/orders/{orderId:guid}/retries", (Guid orderId, OrderSagaStore store) =>
     store.TryGetByOrderId(orderId, out var saga)
         ? Results.Ok(saga.AuditTrail.Where(entry =>
             entry.EventType.Contains("Retry", StringComparison.OrdinalIgnoreCase)))
-        : Results.NotFound());
+        : Results.NotFound())
+    .RequireOperatorToken(operatorToken);
 
 app.Run();

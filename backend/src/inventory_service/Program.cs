@@ -30,6 +30,9 @@ builder.Services.AddCors(options =>
 });
 
 var app = builder.Build();
+var operatorToken = app.Configuration["Operations:ApiToken"];
+if (string.IsNullOrWhiteSpace(operatorToken))
+    app.Logger.LogWarning("Operations:ApiToken is not configured; operator endpoints will return 503.");
 
 var inventoryDbFactory = app.Services.GetRequiredService<IDbContextFactory<InventoryDbContext>>();
 await using (var database = await inventoryDbFactory.CreateDbContextAsync())
@@ -72,7 +75,7 @@ app.MapPost("/inventory/commands/reserve", (
 {
     var outcome = engine.HandleReserveCommand(command);
     return Results.Ok(outcome);
-});
+}).RequireOperatorToken(operatorToken);
 
 app.MapPost("/inventory/commands/release", (
     MessageEnvelope<ReleaseInventoryPayload> command,
@@ -80,12 +83,13 @@ app.MapPost("/inventory/commands/release", (
 {
     var outcome = engine.HandleReleaseCommand(command);
     return Results.Ok(outcome);
-});
+}).RequireOperatorToken(operatorToken);
 
 app.MapPost("/inventory/simulate-fault", (
     StockFaultSimulationRequest request,
     InventoryEngine engine) => engine.TryConfigureSimulation(request, out var item)
         ? Results.Ok(item)
-        : Results.NotFound());
+        : Results.NotFound())
+    .RequireOperatorToken(operatorToken);
 
 app.Run();
