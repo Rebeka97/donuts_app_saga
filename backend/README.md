@@ -11,8 +11,10 @@ dotnet run --project backend/src/order_service/OrderService.csproj -- --urls htt
 ```
 
 They listen on ports 5102, 5103, and 5101 respectively. Start Inventory and
-Payment before submitting an order to Order. The separate `src/` projects are
-the untouched ASP.NET starter templates and do not expose the saga endpoints.
+Payment before submitting an order to Order. The active Saga APIs are in
+`backend/src`. At the repository root, `src/auth_service` is the runnable
+authentication API; the other root `src/` service projects are starter
+templates and do not expose the Saga endpoints.
 
 The authentication API is in `src/auth_service` and listens on port 5104:
 

@@ -1,40 +1,216 @@
-Welcome to the Donut Delivery repository! This is a modern mobile/web application designed for artisanal donut lovers, offering an interactive menu featuring gourmet flavors, detailed descriptions, and precise nutritional macro breakdowns (Protein, Carbs, Fat, and Calories).
+# Donut Delivery
 
-<img width="713" height="1321" alt="image" src="https://github.com/user-attachments/assets/bf545d24-d698-4746-a967-e4ad502285e9" />
-<br>
-<img width="705" height="1161" alt="image" src="https://github.com/user-attachments/assets/4fc90a75-0565-4767-966e-bfa8124ff33e" />
+Donut Delivery is a Flutter donut shop demo backed by ASP.NET Core services. It
+combines a browsable catalog and checkout flow with an asynchronous order Saga
+that demonstrates eventual consistency across Order, Inventory, and Payment
+services.
 
-<h2>Features</h2>
-- Artisanal Donut Menu: Browse through a curated collection of handcrafted, seasonal, and classic donuts.
-<br>
-- Detailed Descriptions: Each donut comes with an engaging marketing description highlighting its flavor profile and unique ingredients.
-<br>
-- Nutritional Macros: Complete transparency with calorie counts and macro nutrient breakdowns (Protein, Carbs, Fat) for every single item.
-<br>
-- Special Editions: Discover themed collections such as our Halloween Series and upcoming Christmas Edition (featuring adorable miniature gingerbread cookie toppers).
-<br>
-- Authentication: Sign-in and sign-up UI is present; backend integration is pending.
-<br>
-- Custom UI Design: Built with a vibrant, playful user interface featuring custom character backgrounds and themes.
+> **Project status:** This is a local-development and interview/demo project,
+> not a production commerce or payment system. The Payment service uses a fake
+> provider by default; Stripe integration is intended for test mode only.
 
-<h2>Current Status & Roadmap</h2>
-- <b>Phase 1 (Completed):</b>Content creation, UI asset integration, menu cataloging, and macro data schema finalization.
-<br>
-- <b>Phase 2 (Completed):</b> Core app structure and authentication UI.
-<br>
-- <b>Phase 3 (In Progress):</b> Shopping cart, checkout, and asynchronous order tracking through a multi-service Saga.
+## Screenshots
 
-<h2>Tech Stack & Backend</h2>
-- Framework: Flutter (Dart)
-<br>
-- Backend & Services: ASP.NET Core Order, Inventory, and Payment services communicate asynchronously through RabbitMQ and persist service-owned state in SQLite.
-<br>
-- Design & Assets: Custom UI/UX graphics, Figma-inspired styling
-<br>
-<br>
+<p align="center">
+  <img width="340" alt="Donut Delivery app screen" src="https://github.com/user-attachments/assets/bf545d24-d698-4746-a967-e4ad502285e9" />
+  &nbsp;&nbsp;
+  <img width="340" alt="Donut Delivery app screen" src="https://github.com/user-attachments/assets/4fc90a75-0565-4767-966e-bfa8124ff33e" />
+</p>
 
-<h2>Backend status</h2>
-Firebase has been removed. The Flutter app's authentication and catalog
-integration is in progress. Local backend setup, RabbitMQ startup, payment
-provider test-mode configuration, service ports, and demo authentication
-credentials are documented in [backend/README.md](./backend/README.md).
+## What the app does
+
+- Browse the donut catalog, view product details, and see nutritional macros.
+- Register, sign in, and sign out using the local AuthService.
+- Add products to a session-based cart and submit an order.
+- Track orders and their Saga audit trail in the order history screen.
+- View `NeedsAttention` and `Inconsistent` orders using the history filters.
+- Follow successful, compensated, and operator-attention Saga outcomes.
+
+## Architecture
+
+The Flutter client calls AuthService for accounts, InventoryService for the
+catalog, and OrderService to submit and track orders. Order, Inventory, and
+Payment then coordinate asynchronously through RabbitMQ. Each service persists
+its own state in a separate SQLite database; there is no distributed database
+transaction.
+
+```mermaid
+flowchart LR
+    Client[Flutter client]
+    Auth[AuthService]
+    Order[Order Service]
+    Inventory[Inventory Service]
+    Payment[Payment Service]
+    Broker[(RabbitMQ)]
+    AuthDb[(auth.db)]
+    OrderDb[(orders.db)]
+    InventoryDb[(inventory.db)]
+    PaymentDb[(payments.db)]
+
+    Client -->|register / sign in| Auth
+    Client -->|read catalog| Inventory
+    Client -->|submit / track order| Order
+    Auth --> AuthDb
+    Order --> OrderDb
+    Inventory --> InventoryDb
+    Payment --> PaymentDb
+    Order <--> Broker
+    Inventory <--> Broker
+    Payment <--> Broker
+```
+
+### Successful order
+
+1. OrderService accepts the order and stores the Saga plus an inventory command
+   in its outbox.
+2. InventoryService reserves the requested stock in its own database and
+   publishes an `InventoryReserved` event.
+3. OrderService receives the event and sends a payment command.
+4. PaymentService processes the payment and publishes its result.
+5. OrderService records the final `Completed` state.
+
+### Failure and recovery
+
+- If stock is unavailable, the order is cancelled without charging the customer.
+- If payment fails transiently, it can be retried; a confirmed failure triggers
+  an inventory-release compensation and the order is cancelled.
+- Unknown payment outcomes and permanent business errors move the Saga to
+  `NeedsAttention` rather than retrying indefinitely.
+- A watchdog checks timed-out, non-terminal Sagas and re-schedules recovery
+  commands. If recovery is exhausted or the Saga lifetime expires, the Saga is
+  escalated for review.
+- Conflicting events after a terminal state are persisted as incidents and
+  exposed through operator endpoints.
+
+The service messaging infrastructure uses transactional outboxes and inbox
+deduplication. Command TTLs, retry limits, exponential backoff, jitter, Saga
+lifetime, and worker intervals are configurable. See
+[`backend/README.md`](./backend/README.md) for implementation and API details.
+
+## Technology
+
+| Area | Technology |
+| --- | --- |
+| Client | Flutter / Dart, `flutter_bloc`, HTTP |
+| Backend APIs | ASP.NET Core on .NET 8 |
+| Messaging | RabbitMQ |
+| Persistence | SQLite with Entity Framework Core |
+| Tests | Flutter widget tests, .NET xUnit end-to-end tests |
+| Optional payment test integration | Stripe test mode |
+
+## Run locally
+
+### Prerequisites
+
+- Flutter SDK and Dart
+- .NET 8 SDK
+- Docker Desktop with Docker Compose
+
+### 1. Start RabbitMQ
+
+From the repository root:
+
+```powershell
+docker compose -f backend/docker-compose.yml up -d
+```
+
+### 2. Start the backend services
+
+Run each command in its own terminal from the repository root:
+
+```powershell
+dotnet run --project src/auth_service/AuthService.csproj -- --urls http://localhost:5104
+```
+
+```powershell
+dotnet run --project backend/src/inventory_service/InventoryService.csproj -- --urls http://localhost:5102
+```
+
+```powershell
+dotnet run --project backend/src/payment_service/PaymentService.csproj -- --urls http://localhost:5103
+```
+
+```powershell
+dotnet run --project backend/src/order_service/OrderService.csproj -- --urls http://localhost:5101
+```
+
+Start RabbitMQ before the three Saga services. The fake payment provider is
+enabled by default, so no payment-provider secret is needed for local runs.
+
+### 3. Start the Flutter app
+
+In another terminal:
+
+```powershell
+flutter pub get
+flutter run
+```
+
+The development API URLs default to `localhost`. This works for desktop and
+web when the services run on the same machine. For the Android emulator, use
+`10.0.2.2` instead of `localhost` in the client API base URLs; for a physical
+device, use the development computer's LAN IP address.
+
+The local demo account is documented in
+[`backend/README.md`](./backend/README.md). It is for local evaluation only.
+
+## Run tests
+
+From the repository root:
+
+```powershell
+flutter test
+dotnet test tests/donut_saga_tests/DonutSaga.Tests.csproj
+```
+
+The .NET tests exercise Saga success, stock and payment failures, compensation,
+watchdog recovery, expired and duplicate commands, payment reconciliation, and
+provider behavior without requiring a live payment account.
+
+## Repository layout
+
+```text
+lib/                         Flutter application
+packages/                    Dart client/repository packages
+test/                        Flutter widget tests
+backend/
+  docker-compose.yml         Local RabbitMQ
+  src/
+    building_blocks/         Shared messaging and Saga contracts
+    order_service/           Order orchestration and watchdog
+    inventory_service/       Stock reservation and compensation
+    payment_service/         Payment provider and reconciliation
+src/auth_service/            Local authentication API
+tests/donut_saga_tests/      .NET end-to-end and provider tests
+```
+
+## Configuration and operational endpoints
+
+Each backend service has its own `appsettings.json` for RabbitMQ and Saga
+settings. SQLite databases are created in the corresponding service directory
+and are ignored by Git. Connection strings can be overridden with environment
+variables; examples and supported names are in
+[`backend/README.md`](./backend/README.md).
+
+Useful local operator endpoints include:
+
+- `GET /orders/operations/attention`
+- `GET /orders/operations/inconsistent`
+- `GET /orders/operations/incidents`
+- `GET /orders/{orderId}/retries`
+- `GET /payments/{idempotencyKey}`
+
+## Limitations
+
+- This is a demonstration of Saga and eventual consistency, not a production
+  deployment blueprint.
+- SQLite and the local RabbitMQ Compose setup are for development.
+- The default payment provider is fake. Stripe must be explicitly configured
+  with a test-mode secret; never commit secrets or use a live secret here.
+- The sample authentication uses in-memory bearer-token state, so tokens are
+  lost when AuthService restarts. Demo credentials and unrestricted local CORS
+  are not suitable for production.
+- The operator screens/endpoints are demonstration tooling and do not provide
+  production-grade authorization, alert delivery, or incident management.
+- The cart is local to the current app session; it is not persisted as a
+  server-side cart.
