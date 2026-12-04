@@ -18,7 +18,7 @@ services.
   &nbsp;&nbsp;
   <img width="700" alt="image" src="https://github.com/user-attachments/assets/ca413fc4-490d-49cb-a9c1-2783e3334717" />
   &nbsp;&nbsp;
-  <img width="700" height="612" alt="image" src="https://github.com/user-attachments/assets/d60b7ccf-3a50-48cc-88e0-12be9fcfb413" />
+  <img width="700" alt="image" src="https://github.com/user-attachments/assets/d60b7ccf-3a50-48cc-88e0-12be9fcfb413" />
 
 </p>
 
