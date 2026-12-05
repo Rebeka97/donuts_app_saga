@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using BuildingBlocks;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 namespace OrderService;
 
@@ -66,19 +67,25 @@ public sealed record OperatorIncidentResponse(
     DateTimeOffset CreatedAt,
     bool IsResolved,
     string? ResolutionNote,
-    DateTimeOffset? ResolvedAt);
+    DateTimeOffset? ResolvedAt,
+    string? EmailStatus,
+    int? EmailAttempts);
 
 public sealed class OrderSagaStore
 {
     private readonly IDbContextFactory<OrderDbContext> _dbContextFactory;
+    private readonly EmailAlertOptions _emailOptions;
 
     public ConcurrentDictionary<Guid, OrderSagaRecord> SagasByOrderId { get; } = new();
     public ConcurrentDictionary<Guid, Guid> OrderIdBySagaId { get; } = new();
     public ConcurrentDictionary<string, DateTimeOffset> ProcessedEventKeys { get; } = new();
 
-    public OrderSagaStore(IDbContextFactory<OrderDbContext> dbContextFactory)
+    public OrderSagaStore(
+        IDbContextFactory<OrderDbContext> dbContextFactory,
+        IOptions<EmailAlertOptions>? emailOptions = null)
     {
         _dbContextFactory = dbContextFactory;
+        _emailOptions = emailOptions?.Value ?? new EmailAlertOptions();
 
         using var database = _dbContextFactory.CreateDbContext();
         var storedOrders = database.Orders
@@ -144,7 +151,15 @@ public sealed class OrderSagaStore
         if (outboxMessages.Length > 0)
             database.Set<OutboxMessageEntity>().AddRange(outboxMessages);
         if (incident is not null)
+        {
             database.OperatorIncidents.Add(incident);
+            if (_emailOptions.Enabled)
+                database.IncidentEmails.Add(new IncidentEmailEntity
+                {
+                    IncidentId = incident.IncidentId,
+                    NextAttemptAt = incident.CreatedAt
+                });
+        }
         database.SaveChanges();
         transaction.Commit();
         SagasByOrderId[saga.OrderId] = saga;
@@ -158,19 +173,27 @@ public sealed class OrderSagaStore
         if (!includeResolved)
             incidents = incidents.Where(incident => !incident.IsResolved);
 
+        var emails = database.IncidentEmails.AsNoTracking()
+            .ToDictionary(email => email.IncidentId);
         return incidents
             .AsEnumerable()
             .OrderByDescending(incident => incident.CreatedAt)
-            .Select(incident => new OperatorIncidentResponse(
-                incident.IncidentId,
-                incident.OrderId,
-                incident.SagaId,
-                incident.IncidentType,
-                incident.Details,
-                incident.CreatedAt,
-                incident.IsResolved,
-                incident.ResolutionNote,
-                incident.ResolvedAt))
+            .Select(incident =>
+            {
+                emails.TryGetValue(incident.IncidentId, out var email);
+                return new OperatorIncidentResponse(
+                    incident.IncidentId,
+                    incident.OrderId,
+                    incident.SagaId,
+                    incident.IncidentType,
+                    incident.Details,
+                    incident.CreatedAt,
+                    incident.IsResolved,
+                    incident.ResolutionNote,
+                    incident.ResolvedAt,
+                    email?.Status,
+                    email?.Attempts);
+            })
             .ToList();
     }
 

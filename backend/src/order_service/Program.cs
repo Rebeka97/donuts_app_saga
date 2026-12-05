@@ -1,6 +1,7 @@
 using BuildingBlocks;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.Extensions.Options;
 using OrderService;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -12,6 +13,7 @@ var connectionString = builder.Configuration.GetConnectionString("Orders")
 builder.Services.Configure<SagaOptions>(builder.Configuration.GetSection(SagaOptions.SectionName));
 builder.Services.Configure<ServiceEndpointsOptions>(builder.Configuration.GetSection(ServiceEndpointsOptions.SectionName));
 builder.Services.Configure<RabbitMqOptions>(builder.Configuration.GetSection(RabbitMqOptions.SectionName));
+builder.Services.Configure<EmailAlertOptions>(builder.Configuration.GetSection("EmailAlerts"));
 builder.Services.AddDbContextFactory<OrderDbContext>(options =>
     options.UseSqlite(connectionString));
 builder.Services.AddSingleton(TimeProvider.System);
@@ -21,6 +23,8 @@ builder.Services.AddSingleton<IEventTransport, RabbitMqEventTransport>();
 builder.Services.AddHostedService<OrderWatchdogWorker>();
 builder.Services.AddHostedService<OutboxDispatcher<OrderDbContext>>();
 builder.Services.AddHostedService<OrderMessageConsumer>();
+builder.Services.AddSingleton<IIncidentEmailSender, SmtpIncidentEmailSender>();
+builder.Services.AddHostedService<IncidentEmailWorker>();
 
 builder.Services.AddCors(options =>
 {
@@ -33,6 +37,7 @@ builder.Services.AddCors(options =>
 });
 
 var app = builder.Build();
+app.Services.GetRequiredService<IOptions<EmailAlertOptions>>().Value.Validate();
 var operatorToken = app.Configuration["Operations:ApiToken"];
 if (string.IsNullOrWhiteSpace(operatorToken))
     app.Logger.LogWarning("Operations:ApiToken is not configured; operator endpoints will return 503.");
@@ -65,6 +70,13 @@ await using (var database = await orderDbFactory.CreateDbContextAsync())
             ON "OperatorIncidents" ("IsResolved", "CreatedAt");
         CREATE INDEX IF NOT EXISTS "IX_OperatorIncidents_SagaId"
             ON "OperatorIncidents" ("SagaId");
+        CREATE TABLE IF NOT EXISTS "IncidentEmails" (
+            "IncidentId" TEXT NOT NULL CONSTRAINT "PK_IncidentEmails" PRIMARY KEY,
+            "Status" TEXT NOT NULL,
+            "Attempts" INTEGER NOT NULL,
+            "NextAttemptAt" TEXT NOT NULL,
+            "SentAt" TEXT NULL
+        );
         """);
 }
 await using (var database = await orderDbFactory.CreateDbContextAsync())

@@ -130,7 +130,41 @@ evaluation, not production authentication.
 When an incident is persisted, OrderService also writes a structured alert to
 its logs: `Warning` for `NeedsAttention` and `Critical` for `Inconsistent`.
 Incidents remain queryable from the operator API and Saga events are published
-through RabbitMQ. This demo does not deliver alerts to an external service.
+through RabbitMQ.
+
+### Optional email alerts
+
+Email alerts for both incident types are disabled by default. To enable them,
+configure an SMTP server supporting STARTTLS and set the variables in the
+OrderService terminal before starting it. For example:
+
+```powershell
+$env:EmailAlerts__Enabled = "true"
+$env:EmailAlerts__Host = "smtp.example.com"
+$env:EmailAlerts__Port = "587"
+$env:EmailAlerts__Username = "smtp-user"
+$env:EmailAlerts__Password = "smtp-app-password"
+$env:EmailAlerts__From = "sender@example.com"
+$env:EmailAlerts__To = "operator@example.com"
+dotnet run --project backend/src/order_service/OrderService.csproj -- --urls http://localhost:5101
+```
+
+Replace the example settings with your provider's values; do not commit the
+password. For Gmail, an app password requires an account with two-step
+verification enabled. If the SMTP server does not require authentication,
+omit both username and password. Invalid enabled settings prevent startup.
+
+Each new incident is queued in the same database transaction as the Saga.
+The worker retries SMTP failures with backoff; `EmailAlerts:MaxAttempts`
+(default 5), `BaseDelayMs` (5000), `MaxDelayMs` (60000), and
+`PollIntervalSeconds` (5) are configurable. The protected incidents endpoint
+reports `emailStatus` (`Pending`, `Sent`, or `Failed`) and `emailAttempts`;
+`null` means email was disabled when the incident was created. Failures are
+also logged. Exhausted alerts require operator action; enabling email later
+does not send old incidents. Queued alerts resume on restart when enabled.
+`Sent` means accepted by the SMTP server, not guaranteed inbox delivery.
+A crash after SMTP acceptance but before saving the result may cause a
+duplicate; run only one OrderService instance for this demo.
 
 For example, authenticate PowerShell requests like this:
 

@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Net.Mail;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -298,6 +299,8 @@ public sealed class OrderSagaEndToEndTests
                 await database.SaveChangesAsync();
                 await database.Database.ExecuteSqlRawAsync(
                     "ALTER TABLE \"Orders\" DROP COLUMN \"PaymentSimulation\"");
+                await database.Database.ExecuteSqlRawAsync(
+                    "DROP TABLE \"IncidentEmails\"");
             }
 
             using var loggerFactory = LoggerFactory.Create(_ => { });
@@ -308,6 +311,7 @@ public sealed class OrderSagaEndToEndTests
             Assert.Equal(orderId, Assert.Single(orders!).OrderId);
             await using var upgradedDatabase = new OrderDbContext(databaseOptions);
             Assert.Null((await upgradedDatabase.Orders.SingleAsync()).PaymentSimulation);
+            Assert.Empty(await upgradedDatabase.IncidentEmails.ToListAsync());
         }
         finally
         {
@@ -359,6 +363,132 @@ public sealed class OrderSagaEndToEndTests
         var payment = Assert.Single(await rig.GetPaymentsAsync());
         Assert.Equal(PaymentStatus.Failed, payment.Status);
         Assert.Equal(ErrorKind.PermanentBusinessError, payment.ErrorKind);
+        var incidents = await rig.OrderClient.GetFromJsonAsync<OperatorIncidentResponse[]>(
+            "/orders/operations/incidents");
+        Assert.Null(Assert.Single(incidents!).EmailStatus);
+    }
+
+    [Theory]
+    [InlineData(0, "Sent", 1)]
+    [InlineData(1, "Sent", 2)]
+    [InlineData(3, "Failed", 2)]
+    public async Task Incident_email_is_sent_or_retried_with_a_bounded_failure(
+        int failures, string expectedStatus, int expectedAttempts)
+    {
+        var sender = new TestIncidentEmailSender(failures);
+        using var rig = new SagaTestRig(PaymentSimulation.PermanentFailure, emailSender: sender);
+        var saga = await rig.PlaceOrderAsync(await rig.GetDonutAsync());
+        Assert.Equal(SagaState.NeedsAttention, saga.State);
+
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        OperatorIncidentResponse? incident = null;
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            var incidents = await rig.OrderClient.GetFromJsonAsync<OperatorIncidentResponse[]>(
+                "/orders/operations/incidents");
+            incident = incidents!.SingleOrDefault(item => item.OrderId == saga.OrderId);
+            if (incident?.EmailStatus == expectedStatus) break;
+            await Task.Delay(50);
+        }
+
+        Assert.NotNull(incident);
+        Assert.Equal(expectedStatus, incident!.EmailStatus);
+        Assert.Equal(expectedAttempts, incident.EmailAttempts);
+        Assert.Equal(expectedAttempts, sender.Attempts);
+        Assert.Equal(saga.OrderId, sender.LastOrderId);
+        Assert.Equal("PaymentFailedEvent", sender.LastIncidentType);
+    }
+
+    [Fact]
+    public void Enabled_email_alerts_require_valid_configuration()
+    {
+        new EmailAlertOptions().Validate();
+        Assert.Throws<InvalidOperationException>(() => new EmailAlertOptions { Enabled = true }.Validate());
+        Assert.Throws<InvalidOperationException>(() => new EmailAlertOptions
+        {
+            Enabled = true,
+            Host = "localhost",
+            From = "sender@example.test",
+            To = "operator@example.test",
+            Username = "user"
+        }.Validate());
+    }
+
+    [Fact]
+    public async Task Inconsistent_order_also_queues_an_email_alert()
+    {
+        var sender = new TestIncidentEmailSender(0);
+        using var rig = new SagaTestRig(PaymentSimulation.None, emailSender: sender);
+        var saga = await rig.PlaceOrderAsync(await rig.GetDonutAsync());
+        Assert.Equal(SagaState.Completed, saga.State);
+        rig.OrderServices.GetRequiredService<OrderSagaEngine>().HandlePaymentFailed(
+            new PaymentFailedEvent(saga.OrderId, saga.SagaId, "Conflicting event",
+                ErrorKind.Transient, false, DateTimeOffset.UtcNow));
+
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        while (sender.Attempts == 0 && DateTimeOffset.UtcNow < deadline)
+            await Task.Delay(50);
+        Assert.Equal(1, sender.Attempts);
+        Assert.Equal(saga.OrderId, sender.LastOrderId);
+        Assert.Equal("InconsistentState", sender.LastIncidentType);
+    }
+
+    [Fact]
+    public async Task Queued_incident_email_is_sent_after_service_restart()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "donut-email-restart", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        var databasePath = Path.Combine(directory, "orders.db");
+        var databaseOptions = new DbContextOptionsBuilder<OrderDbContext>()
+            .UseSqlite($"Data Source={databasePath}").Options;
+        var incidentId = Guid.NewGuid();
+        var orderId = Guid.NewGuid();
+        try
+        {
+            await using (var database = new OrderDbContext(databaseOptions))
+            {
+                await database.Database.EnsureCreatedAsync();
+                database.OperatorIncidents.Add(new OperatorIncidentEntity
+                {
+                    IncidentId = incidentId,
+                    OrderId = orderId,
+                    SagaId = Guid.NewGuid(),
+                    IncidentType = "NeedsAttention",
+                    Details = "Previously queued",
+                    CreatedAt = DateTimeOffset.UtcNow
+                });
+                database.IncidentEmails.Add(new IncidentEmailEntity
+                {
+                    IncidentId = incidentId,
+                    NextAttemptAt = DateTimeOffset.UtcNow
+                });
+                await database.SaveChangesAsync();
+            }
+
+            var sender = new TestIncidentEmailSender(0);
+            using var loggerFactory = LoggerFactory.Create(_ => { });
+            var transport = new InMemoryEventTransport(loggerFactory.CreateLogger<InMemoryEventTransport>());
+            using var factory = new OrderApplicationFactory(databasePath, transport, 0, emailSender: sender);
+            using var client = factory.CreateClient();
+            var deadline = DateTimeOffset.UtcNow.AddSeconds(10);
+            string? status = null;
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                await using var database = new OrderDbContext(databaseOptions);
+                status = (await database.IncidentEmails.AsNoTracking().SingleAsync()).Status;
+                if (status == "Sent") break;
+                await Task.Delay(50);
+            }
+
+            Assert.Equal("Sent", status);
+            Assert.Equal(1, sender.Attempts);
+            Assert.Equal(orderId, sender.LastOrderId);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, recursive: true);
+        }
     }
 
     [Fact]
@@ -764,7 +894,8 @@ internal sealed class SagaTestRig : IDisposable
         IPaymentProvider? paymentProvider = null,
         IReadOnlyDictionary<string, int>? initialQuantities = null,
         bool enablePaymentSimulation = false,
-        bool dropInitialPayment = false)
+        bool dropInitialPayment = false,
+        IIncidentEmailSender? emailSender = null)
     {
         _databaseDirectory = Path.Combine(
             Path.GetTempPath(),
@@ -816,7 +947,8 @@ internal sealed class SagaTestRig : IDisposable
             Path.Combine(_databaseDirectory, "orders.db"),
             _transport,
             maxRetries,
-            enablePaymentSimulation);
+            enablePaymentSimulation,
+            emailSender);
         _orderClient = _orderFactory.CreateClient();
         _orderClient.DefaultRequestHeaders.Authorization =
             new AuthenticationHeaderValue("Bearer", OperatorToken);
@@ -1170,7 +1302,8 @@ internal sealed class OrderApplicationFactory(
     string databasePath,
     InMemoryEventTransport transport,
     int maxRetries,
-    bool enablePaymentSimulation = false)
+    bool enablePaymentSimulation = false,
+    IIncidentEmailSender? emailSender = null)
     : WebApplicationFactory<OrderService.IntegrationTestMarker>
 {
     protected override void ConfigureWebHost(IWebHostBuilder builder)
@@ -1185,6 +1318,14 @@ internal sealed class OrderApplicationFactory(
                 ["Saga:WatchdogIntervalSeconds"] = "3600",
                 ["Saga:DefaultCommandTtlSeconds"] = "5",
                 ["Demo:EnablePaymentSimulation"] = enablePaymentSimulation.ToString(),
+                ["EmailAlerts:Enabled"] = (emailSender is not null).ToString(),
+                ["EmailAlerts:Host"] = "localhost",
+                ["EmailAlerts:From"] = "sender@example.test",
+                ["EmailAlerts:To"] = "operator@example.test",
+                ["EmailAlerts:PollIntervalSeconds"] = "1",
+                ["EmailAlerts:MaxAttempts"] = "2",
+                ["EmailAlerts:BaseDelayMs"] = "10",
+                ["EmailAlerts:MaxDelayMs"] = "10",
                 ["Operations:ApiToken"] = SagaTestRig.OperatorToken
             }));
         builder.ConfigureTestServices(services =>
@@ -1196,7 +1337,30 @@ internal sealed class OrderApplicationFactory(
                 options.UseSqlite($"Data Source={databasePath}"));
             services.RemoveAll<IEventTransport>();
             services.AddSingleton<IEventTransport>(transport);
+            if (emailSender is not null)
+            {
+                services.RemoveAll<IIncidentEmailSender>();
+                services.AddSingleton(emailSender);
+            }
             services.Configure<RabbitMqOptions>(options => options.OutboxPollIntervalMs = 10);
         });
+    }
+}
+
+internal sealed class TestIncidentEmailSender(int failures) : IIncidentEmailSender
+{
+    private int _attempts;
+    public int Attempts => Volatile.Read(ref _attempts);
+    public Guid LastOrderId { get; private set; }
+    public string? LastIncidentType { get; private set; }
+
+    public Task SendAsync(OperatorIncidentEntity incident, CancellationToken cancellationToken)
+    {
+        LastOrderId = incident.OrderId;
+        LastIncidentType = incident.IncidentType;
+        var attempt = Interlocked.Increment(ref _attempts);
+        if (attempt <= failures)
+            throw new SmtpException("Simulated SMTP failure.");
+        return Task.CompletedTask;
     }
 }

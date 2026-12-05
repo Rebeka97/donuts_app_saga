@@ -10,6 +10,7 @@ public sealed class OrderDbContext(DbContextOptions<OrderDbContext> options)
     public DbSet<OrderItemEntity> OrderItems => Set<OrderItemEntity>();
     public DbSet<OrderAuditEntryEntity> AuditTrail => Set<OrderAuditEntryEntity>();
     public DbSet<OperatorIncidentEntity> OperatorIncidents => Set<OperatorIncidentEntity>();
+    public DbSet<IncidentEmailEntity> IncidentEmails => Set<IncidentEmailEntity>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -55,6 +56,11 @@ public sealed class OrderDbContext(DbContextOptions<OrderDbContext> options)
             entity.Property(incident => incident.IncidentType).HasMaxLength(100).IsRequired();
             entity.Property(incident => incident.Details).IsRequired();
             entity.Property(incident => incident.ResolutionNote);
+        });
+
+        modelBuilder.Entity<IncidentEmailEntity>(entity =>
+        {
+            entity.HasKey(email => email.IncidentId);
         });
     }
 }
@@ -110,4 +116,13 @@ public sealed class OperatorIncidentEntity
     public bool IsResolved { get; set; }
     public string? ResolutionNote { get; set; }
     public DateTimeOffset? ResolvedAt { get; set; }
+}
+
+public sealed class IncidentEmailEntity
+{
+    public Guid IncidentId { get; set; }
+    public string Status { get; set; } = "Pending";
+    public int Attempts { get; set; }
+    public DateTimeOffset NextAttemptAt { get; set; }
+    public DateTimeOffset? SentAt { get; set; }
 }
