@@ -1,11 +1,77 @@
+import 'dart:convert';
+
 import 'package:donuts_app/screens/home/blocs/cart/cart.dart';
 import 'package:donuts_app/screens/home/views/cart_screen.dart';
 import 'package:donut_repository/donut_repository.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 
 void main() {
+  testWidgets('selected payment simulation is sent with the order', (
+    tester,
+  ) async {
+    final cartCubit = _cartWithDonut();
+    Map<String, dynamic>? sentOrder;
+    Uri? requestUri;
+    final client = MockClient((request) async {
+      requestUri = request.url;
+      sentOrder = jsonDecode(request.body) as Map<String, dynamic>;
+      return http.Response('{"orderId":"order-1","state":0}', 202);
+    });
+
+    await tester.pumpWidget(
+      BlocProvider.value(
+        value: cartCubit,
+        child: MaterialApp(home: CartScreen(httpClient: client)),
+      ),
+    );
+    await tester.tap(find.text('Simulate payment failure'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Temporary payment failure'));
+    await tester.pumpAndSettle();
+    expect(find.text('Simulation: Temporary payment failure'), findsOneWidget);
+
+    await tester.tap(find.text('Place Order'));
+    await tester.pumpAndSettle();
+    expect(sentOrder!['paymentSimulation'], 'transient');
+    expect(requestUri!.path, '/orders/simulate-payment');
+    expect(find.text('Order received'), findsOneWidget);
+    expect(
+      find.textContaining('Follow its status in Order History.'),
+      findsOneWidget,
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+    client.close();
+    await cartCubit.close();
+  });
+
+  testWidgets('unavailable simulation endpoint keeps the cart', (tester) async {
+    final cartCubit = _cartWithDonut();
+    final client = MockClient((_) async => http.Response('Not found', 404));
+    await tester.pumpWidget(
+      BlocProvider.value(
+        value: cartCubit,
+        child: MaterialApp(home: CartScreen(httpClient: client)),
+      ),
+    );
+    await tester.tap(find.text('Simulate payment failure'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Unknown payment outcome'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Place Order'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Order not placed'), findsOneWidget);
+    expect(find.textContaining('HTTP 404'), findsOneWidget);
+    expect(cartCubit.state.items, hasLength(1));
+    await tester.pumpWidget(const SizedBox.shrink());
+    client.close();
+    await cartCubit.close();
+  });
+
   testWidgets('successful order shows confirmation and clears the cart', (
     tester,
   ) async {

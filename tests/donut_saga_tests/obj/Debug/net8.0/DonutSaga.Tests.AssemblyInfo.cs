@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("DonutSaga.Tests")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+a7f2ae11a81e61296bdb264de809f25d67aa8abf")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+3f08c09ddedb21a5ed3e6833a31a3e6ab2ac416a")]
 [assembly: System.Reflection.AssemblyProductAttribute("DonutSaga.Tests")]
 [assembly: System.Reflection.AssemblyTitleAttribute("DonutSaga.Tests")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]

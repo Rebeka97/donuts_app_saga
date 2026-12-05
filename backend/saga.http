@@ -24,6 +24,23 @@ Content-Type: application/json
   ]
 }
 
+### Submit an order with a simulated temporary payment failure (requires Demo:EnablePaymentSimulation)
+POST {{orderUrl}}/orders/simulate-payment
+Content-Type: application/json
+
+{
+  "totalAmount": 5.99,
+  "paymentSimulation": "transient",
+  "items": [
+    {
+      "donutId": "11111111-1111-1111-1111-111111111101",
+      "name": "Blood Orange Blaze",
+      "quantity": 1,
+      "unitPrice": 5.99
+    }
+  ]
+}
+
 ### List orders
 GET {{orderUrl}}/orders
 

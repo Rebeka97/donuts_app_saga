@@ -26,6 +26,7 @@ public sealed class OrderSagaRecord
     public string? ExternalTransactionId { get; set; }
     public string? FailureReason { get; set; }
     public string? OperatorNote { get; set; }
+    public string? PaymentSimulation { get; init; }
     public DateTimeOffset UpdatedAt { get; set; }
 
     public List<AuditLogEntry> AuditTrail { get; } = [];
@@ -36,9 +37,21 @@ public sealed class OrderSagaRecord
         SagaState.Inconsistent;
 }
 
+/// <summary>Creates an order, optionally selecting a local payment failure simulation.</summary>
 public sealed record CreateOrderRequest(
     decimal TotalAmount,
-    IReadOnlyList<OrderItemDto> Items);
+    IReadOnlyList<OrderItemDto> Items,
+    string? PaymentSimulation = null);
+
+public static class PaymentSimulations
+{
+    public const string TransientFailure = "transient";
+    public const string PermanentFailure = "permanent";
+    public const string UnknownOutcome = "unknown";
+
+    public static bool IsValid(string? value) =>
+        value is null or TransientFailure or PermanentFailure or UnknownOutcome;
+}
 
 public sealed record ResolveAttentionRequest(
     SagaState TargetState,
@@ -211,6 +224,7 @@ public sealed class OrderSagaStore
             ExternalTransactionId = entity.ExternalTransactionId,
             FailureReason = entity.FailureReason,
             OperatorNote = entity.OperatorNote,
+            PaymentSimulation = entity.PaymentSimulation,
             UpdatedAt = entity.UpdatedAt
         };
         saga.AuditTrail.AddRange(entity.AuditTrail.OrderBy(entry => entry.Id).Select(entry => new AuditLogEntry(
@@ -234,6 +248,7 @@ public sealed class OrderSagaStore
         entity.ExternalTransactionId = saga.ExternalTransactionId;
         entity.FailureReason = saga.FailureReason;
         entity.OperatorNote = saga.OperatorNote;
+        entity.PaymentSimulation = saga.PaymentSimulation;
         entity.UpdatedAt = saga.UpdatedAt;
         entity.Items = saga.Items.Select(item => new OrderItemEntity
         {

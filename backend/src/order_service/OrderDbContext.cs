@@ -73,6 +73,7 @@ public sealed class OrderSagaEntity
     public string? ExternalTransactionId { get; set; }
     public string? FailureReason { get; set; }
     public string? OperatorNote { get; set; }
+    public string? PaymentSimulation { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
     public List<OrderItemEntity> Items { get; set; } = [];
     public List<OrderAuditEntryEntity> AuditTrail { get; set; } = [];

@@ -15,6 +15,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Microsoft.EntityFrameworkCore;
 using OrderService;
 using PaymentService;
@@ -183,6 +184,136 @@ public sealed class OrderSagaEndToEndTests
         var currentStock = await rig.GetDonutAsync();
         Assert.Equal(100, currentStock.AvailableQuantity);
         Assert.Equal(0, currentStock.ReservedQuantity);
+    }
+
+    [Theory]
+    [InlineData("transient", SagaState.Cancelled, 100, 0)]
+    [InlineData("permanent", SagaState.NeedsAttention, 99, 1)]
+    [InlineData("unknown", SagaState.NeedsAttention, 99, 1)]
+    public async Task Order_payment_simulation_runs_through_the_saga(
+        string simulation, SagaState expectedState, int available, int reserved)
+    {
+        using var rig = new SagaTestRig(PaymentSimulation.None, maxRetries: 1, enablePaymentSimulation: true);
+        var donut = await rig.GetDonutAsync();
+        var accepted = await rig.SubmitOrderAsync(donut, simulation);
+        var saga = await rig.WaitForOrderAsync(accepted.OrderId, expectedState);
+
+        Assert.Contains(saga.AuditTrail, entry =>
+            entry.EventType == nameof(OrderCreatedEvent) &&
+            entry.Details.Contains($"Payment simulation: {simulation}."));
+        Assert.Contains(saga.AuditTrail, entry => entry.EventType == nameof(PaymentFailedEvent));
+        if (simulation == "transient")
+        {
+            Assert.Equal(2, rig.PaymentProcessAttempts);
+            Assert.Contains(saga.AuditTrail, entry => entry.EventType == nameof(InventoryReleasedEvent));
+        }
+
+        var stock = await rig.GetDonutAsync();
+        Assert.Equal(available, stock.AvailableQuantity);
+        Assert.Equal(reserved, stock.ReservedQuantity);
+    }
+
+    [Fact]
+    public async Task Payment_simulation_requires_opt_in_and_rejects_unknown_scenarios()
+    {
+        using var rig = new SagaTestRig(PaymentSimulation.None);
+        var donut = await rig.GetDonutAsync();
+        var items = new[] { new OrderItemDto(donut.DonutId, donut.Name, 1, donut.Price) };
+        using var disabled = await rig.OrderClient.PostAsJsonAsync(
+            "/orders/simulate-payment", new CreateOrderRequest(donut.Price, items, "transient"));
+        using var invalid = await rig.OrderClient.PostAsJsonAsync(
+            "/orders/simulate-payment", new CreateOrderRequest(donut.Price, items, "other"));
+        using var normalRoute = await rig.OrderClient.PostAsJsonAsync(
+            "/orders", new CreateOrderRequest(donut.Price, items, "transient"));
+
+        Assert.Equal(HttpStatusCode.BadRequest, disabled.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, normalRoute.StatusCode);
+        Assert.Empty((await rig.OrderClient.GetFromJsonAsync<OrderSagaSnapshot[]>("/orders"))!);
+    }
+
+    [Fact]
+    public async Task Watchdog_recovery_preserves_payment_simulation_after_reload()
+    {
+        using var rig = new SagaTestRig(
+            PaymentSimulation.None,
+            maxRetries: 1,
+            enablePaymentSimulation: true,
+            dropInitialPayment: true);
+        var accepted = await rig.SubmitOrderAsync(await rig.GetDonutAsync(), "transient");
+        await rig.WaitForOrderAsync(accepted.OrderId, SagaState.InventoryReserved);
+
+        var factory = rig.OrderServices.GetRequiredService<IDbContextFactory<OrderDbContext>>();
+        var reloadedStore = new OrderSagaStore(factory);
+        Assert.True(reloadedStore.TryGetByOrderId(accepted.OrderId, out var reloadedSaga));
+        Assert.Equal("transient", reloadedSaga.PaymentSimulation);
+        reloadedSaga.StepTimeoutAt = DateTimeOffset.UtcNow.AddSeconds(-1);
+        reloadedStore.Save(reloadedSaga);
+
+        var engine = new OrderSagaEngine(
+            reloadedStore,
+            Options.Create(new SagaOptions { MaxRetries = 1, BaseDelayMs = 1, MaxDelayMs = 1 }),
+            rig.OrderServices.GetRequiredService<ILogger<OrderSagaEngine>>());
+        Assert.Equal(1, engine.RunWatchdogSweep());
+        await using var database = await factory.CreateDbContextAsync();
+        var commands = await database.Set<OutboxMessageEntity>()
+            .Where(message => message.RoutingKey == SagaRoutingKeys.PaymentProcess)
+            .ToListAsync();
+        var recovered = commands.Select(message =>
+            JsonSerializer.Deserialize<MessageEnvelope<ProcessPaymentPayload>>(
+                message.Body, new JsonSerializerOptions(JsonSerializerDefaults.Web))!)
+            .Single(command => command.RetryCount == 1);
+        Assert.True(recovered.Payload.SimulateFailure);
+        Assert.False(recovered.Payload.SimulatePermanentBusinessError);
+        Assert.False(recovered.Payload.SimulateUnknownOutcome);
+    }
+
+    [Fact]
+    public async Task Existing_order_database_gains_simulation_column_without_losing_orders()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "donut-order-upgrade", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        var databasePath = Path.Combine(directory, "orders.db");
+        var databaseOptions = new DbContextOptionsBuilder<OrderDbContext>()
+            .UseSqlite($"Data Source={databasePath}")
+            .Options;
+        var orderId = Guid.NewGuid();
+        try
+        {
+            await using (var database = new OrderDbContext(databaseOptions))
+            {
+                await database.Database.EnsureCreatedAsync();
+                var now = DateTimeOffset.UtcNow;
+                database.Orders.Add(new OrderSagaEntity
+                {
+                    OrderId = orderId,
+                    SagaId = Guid.NewGuid(),
+                    TotalAmount = 5,
+                    CreatedAt = now,
+                    UpdatedAt = now,
+                    StepTimeoutAt = now.AddMinutes(1),
+                    SagaExpiresAt = now.AddMinutes(5),
+                    State = SagaState.Completed
+                });
+                await database.SaveChangesAsync();
+                await database.Database.ExecuteSqlRawAsync(
+                    "ALTER TABLE \"Orders\" DROP COLUMN \"PaymentSimulation\"");
+            }
+
+            using var loggerFactory = LoggerFactory.Create(_ => { });
+            var transport = new InMemoryEventTransport(loggerFactory.CreateLogger<InMemoryEventTransport>());
+            using var factory = new OrderApplicationFactory(databasePath, transport, 0);
+            using var client = factory.CreateClient();
+            var orders = await client.GetFromJsonAsync<OrderSagaSnapshot[]>("/orders");
+            Assert.Equal(orderId, Assert.Single(orders!).OrderId);
+            await using var upgradedDatabase = new OrderDbContext(databaseOptions);
+            Assert.Null((await upgradedDatabase.Orders.SingleAsync()).PaymentSimulation);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, recursive: true);
+        }
     }
 
     [Fact]
@@ -623,6 +754,7 @@ internal sealed class SagaTestRig : IDisposable
     public HttpClient InventoryClient => _inventoryClient;
     public HttpClient PaymentClient => _paymentClient;
     public HttpClient OrderClient => _orderClient;
+    public IServiceProvider OrderServices => _orderFactory.Services;
 
     public SagaTestRig(
         PaymentSimulation paymentSimulation,
@@ -630,7 +762,9 @@ internal sealed class SagaTestRig : IDisposable
         bool failInventoryRelease = false,
         bool dropInitialInventoryReserve = false,
         IPaymentProvider? paymentProvider = null,
-        IReadOnlyDictionary<string, int>? initialQuantities = null)
+        IReadOnlyDictionary<string, int>? initialQuantities = null,
+        bool enablePaymentSimulation = false,
+        bool dropInitialPayment = false)
     {
         _databaseDirectory = Path.Combine(
             Path.GetTempPath(),
@@ -640,6 +774,7 @@ internal sealed class SagaTestRig : IDisposable
 
         _loggerFactory = LoggerFactory.Create(_ => { });
         var dropReserve = dropInitialInventoryReserve;
+        var dropPayment = dropInitialPayment;
         _transport = new InMemoryEventTransport(
             _loggerFactory.CreateLogger<InMemoryEventTransport>())
         {
@@ -649,6 +784,12 @@ internal sealed class SagaTestRig : IDisposable
                 {
                     dropReserve = false;
                     return message with { RoutingKey = "inventory.reserve.dropped" };
+                }
+
+                if (dropPayment && message.RoutingKey == SagaRoutingKeys.PaymentProcess)
+                {
+                    dropPayment = false;
+                    return message with { RoutingKey = "payment.process.dropped" };
                 }
 
                 return TransformMessage(message, paymentSimulation, failInventoryRelease);
@@ -674,7 +815,8 @@ internal sealed class SagaTestRig : IDisposable
         _orderFactory = new OrderApplicationFactory(
             Path.Combine(_databaseDirectory, "orders.db"),
             _transport,
-            maxRetries);
+            maxRetries,
+            enablePaymentSimulation);
         _orderClient = _orderFactory.CreateClient();
         _orderClient.DefaultRequestHeaders.Authorization =
             new AuthenticationHeaderValue("Bearer", OperatorToken);
@@ -763,12 +905,14 @@ internal sealed class SagaTestRig : IDisposable
             $"PaymentOutbox={ReadOutbox<PaymentDbContext>(_paymentFactory.Services)}");
     }
 
-    public async Task<AcceptedOrder> SubmitOrderAsync(DonutStockItem donut)
+    public async Task<AcceptedOrder> SubmitOrderAsync(DonutStockItem donut, string? paymentSimulation = null)
     {
         var request = new CreateOrderRequest(
             donut.Price,
-            [new OrderItemDto(donut.DonutId, donut.Name, 1, donut.Price)]);
-        using var response = await _orderClient.PostAsJsonAsync("/orders", request);
+            [new OrderItemDto(donut.DonutId, donut.Name, 1, donut.Price)],
+            paymentSimulation);
+        var path = paymentSimulation is null ? "/orders" : "/orders/simulate-payment";
+        using var response = await _orderClient.PostAsJsonAsync(path, request);
 
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
         var accepted = await response.Content.ReadFromJsonAsync<AcceptedOrder>();
@@ -1025,7 +1169,8 @@ internal sealed record CapturedHttpRequest(
 internal sealed class OrderApplicationFactory(
     string databasePath,
     InMemoryEventTransport transport,
-    int maxRetries)
+    int maxRetries,
+    bool enablePaymentSimulation = false)
     : WebApplicationFactory<OrderService.IntegrationTestMarker>
 {
     protected override void ConfigureWebHost(IWebHostBuilder builder)
@@ -1039,6 +1184,7 @@ internal sealed class OrderApplicationFactory(
                 ["Saga:MaxDelayMs"] = "1",
                 ["Saga:WatchdogIntervalSeconds"] = "3600",
                 ["Saga:DefaultCommandTtlSeconds"] = "5",
+                ["Demo:EnablePaymentSimulation"] = enablePaymentSimulation.ToString(),
                 ["Operations:ApiToken"] = SagaTestRig.OperatorToken
             }));
         builder.ConfigureTestServices(services =>

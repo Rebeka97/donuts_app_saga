@@ -85,6 +85,31 @@ Useful operations endpoints:
 Order history refreshes periodically while the Flutter screen is open and
 provides filters for `NeedsAttention` and `Inconsistent` sagas.
 
+## Simulating a payment failure
+
+This is an opt-in local demo feature. Use the fake payment provider, and set
+the following in the OrderService terminal before starting or restarting it:
+
+```powershell
+$env:Demo__EnablePaymentSimulation = "true"
+dotnet run --project backend/src/order_service/OrderService.csproj -- --urls http://localhost:5101
+```
+
+In the cart, select **Simulate payment failure**, choose a scenario, then
+press **Place Order**. The order is actually created and affects local stock.
+Open **Order history**, expand the order, and inspect its status, failure reason,
+and Saga audit trail. The accepted response is not a payment confirmation.
+
+- Temporary failure retries, then cancels the order and releases stock.
+- Permanent failure enters `NeedsAttention` and keeps stock reserved.
+- Unknown outcome enters `NeedsAttention`; payment cancellation and
+  reconciliation are attempted before stock can be released.
+
+Select **No simulation** for normal orders. Scenarios apply only to the
+selected order and survive service restarts and watchdog recovery. With the
+setting absent or false, the API rejects simulation requests. Do not enable
+this public demo capability in production or with a real payment provider.
+
 ## Operator access and alerts
 
 Order and Payment operator endpoints and Inventory's direct command/test

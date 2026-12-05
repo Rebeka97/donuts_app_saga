@@ -17,11 +17,13 @@ import 'package:http/http.dart' as http;
 class CartScreen extends StatefulWidget {
   final Future<void> Function(CartState state)? onCheckout;
   final String orderServiceBaseUrl;
+  final http.Client? httpClient;
 
   const CartScreen({
     super.key,
     this.onCheckout,
     this.orderServiceBaseUrl = 'http://localhost:5101',
+    this.httpClient,
   });
 
   @override
@@ -30,6 +32,54 @@ class CartScreen extends StatefulWidget {
 
 class _CartScreenState extends State<CartScreen> {
   bool _isSubmitting = false;
+  String? _paymentSimulation;
+  late final http.Client _httpClient;
+
+  @override
+  void initState() {
+    super.initState();
+    _httpClient = widget.httpClient ?? http.Client();
+  }
+
+  @override
+  void dispose() {
+    if (widget.httpClient == null) _httpClient.close();
+    super.dispose();
+  }
+
+  static const _simulationLabels = {
+    'transient': 'Temporary payment failure',
+    'permanent': 'Permanent payment failure',
+    'unknown': 'Unknown payment outcome',
+  };
+
+  Future<void> _selectPaymentSimulation() async {
+    final selected = await showDialog<String>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: const Text('Simulate payment failure'),
+        children: [
+          const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 24),
+            child: Text(
+              'Demo only. A real order is created; follow its status in Order History.',
+            ),
+          ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(context, 'none'),
+            child: const Text('No simulation'),
+          ),
+          for (final entry in _simulationLabels.entries)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, entry.key),
+              child: Text(entry.value),
+            ),
+        ],
+      ),
+    );
+    if (!mounted || selected == null) return;
+    setState(() => _paymentSimulation = selected == 'none' ? null : selected);
+  }
 
   Future<void> _submitOrder(BuildContext context, CartState state) async {
     if (_isSubmitting || state.items.isEmpty) return;
@@ -55,6 +105,8 @@ class _CartScreenState extends State<CartScreen> {
       } else {
         final payload = {
           'totalAmount': state.totalPrice,
+          if (_paymentSimulation != null)
+            'paymentSimulation': _paymentSimulation,
           'items': state.items
               .map(
                 (item) => {
@@ -67,11 +119,14 @@ class _CartScreenState extends State<CartScreen> {
               .toList(),
         };
 
+        final endpoint = _paymentSimulation == null
+            ? '/orders'
+            : '/orders/simulate-payment';
         final uri = Uri.parse(
-          '${widget.orderServiceBaseUrl.replaceAll(RegExp(r'/+$'), '')}/orders',
+          '${widget.orderServiceBaseUrl.replaceAll(RegExp(r'/+$'), '')}$endpoint',
         );
 
-        final response = await http.post(
+        final response = await _httpClient.post(
           uri,
           headers: {'Content-Type': 'application/json'},
           body: jsonEncode(payload),
@@ -96,7 +151,7 @@ class _CartScreenState extends State<CartScreen> {
             final sagaState = decoded['state'];
             if (orderId != null || sagaState != null) {
               successMessage =
-                  'Your order has been received${orderId != null ? ' (#$orderId)' : ''}${sagaState != null ? ' — $sagaState' : ''}.';
+                  'Your order has been received${orderId != null ? ' (#$orderId)' : ''}${sagaState != null ? ' — $sagaState' : ''}. Follow its status in Order History.';
             }
           }
         } on FormatException catch (error) {
@@ -138,7 +193,13 @@ class _CartScreenState extends State<CartScreen> {
           color: color,
           size: 52,
         ),
-        title: Text(succeeded ? 'Order confirmed' : 'Order not placed'),
+        title: Text(
+          succeeded
+              ? (widget.onCheckout == null
+                    ? 'Order received'
+                    : 'Order confirmed')
+              : 'Order not placed',
+        ),
         content: Text(
           succeeded
               ? message
@@ -265,14 +326,10 @@ class _CartScreenState extends State<CartScreen> {
                             _CartQuantityField(
                               donutId: item.donut.donutId,
                               quantity: item.quantity,
-                              availableQuantity:
-                                  item.donut.availableQuantity,
+                              availableQuantity: item.donut.availableQuantity,
                               onSubmitted: (quantity) => context
                                   .read<CartCubit>()
-                                  .updateQuantity(
-                                    item.donut.donutId,
-                                    quantity,
-                                  ),
+                                  .updateQuantity(item.donut.donutId, quantity),
                             ),
                             IconButton(
                               tooltip: 'Increase quantity',
@@ -283,7 +340,8 @@ class _CartScreenState extends State<CartScreen> {
                                 height: 36,
                               ),
                               padding: EdgeInsets.zero,
-                              onPressed: _isSubmitting ||
+                              onPressed:
+                                  _isSubmitting ||
                                       item.quantity >=
                                           item.donut.availableQuantity
                                   ? null
@@ -360,6 +418,19 @@ class _CartScreenState extends State<CartScreen> {
                               fontSize: 13,
                             ),
                             textAlign: TextAlign.center,
+                          ),
+                        ],
+                        if (widget.onCheckout == null) ...[
+                          TextButton.icon(
+                            onPressed: _isSubmitting
+                                ? null
+                                : _selectPaymentSimulation,
+                            icon: const Icon(Icons.science_outlined),
+                            label: Text(
+                              _paymentSimulation == null
+                                  ? 'Simulate payment failure'
+                                  : 'Simulation: ${_simulationLabels[_paymentSimulation]}',
+                            ),
                           ),
                         ],
                         const SizedBox(height: AppDimens.spaceM),

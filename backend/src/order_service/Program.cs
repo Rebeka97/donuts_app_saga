@@ -44,6 +44,8 @@ await using (var scope = app.Services.CreateAsyncScope())
 }
 var orderDbFactory = app.Services.GetRequiredService<IDbContextFactory<OrderDbContext>>();
 await OutboxMessage.EnsureStorageAsync(orderDbFactory);
+await OutboxMessage.EnsureColumnAsync(
+    orderDbFactory, "Orders", "PaymentSimulation", "TEXT NULL");
 await using (var database = await orderDbFactory.CreateDbContextAsync())
 {
     await database.Database.ExecuteSqlRawAsync(
@@ -80,6 +82,23 @@ app.MapGet("/health", () => Results.Ok(new { service = "OrderService", status = 
 app.MapPost("/orders", (
     CreateOrderRequest request,
     OrderSagaEngine engine) =>
+    request.PaymentSimulation is null
+        ? CreateOrder(request, engine)
+        : Results.BadRequest(new { error = "Use the simulation endpoint for payment simulations." }));
+
+app.MapPost("/orders/simulate-payment", (
+    CreateOrderRequest request,
+    OrderSagaEngine engine) =>
+{
+    if (request.PaymentSimulation is null || !PaymentSimulations.IsValid(request.PaymentSimulation))
+        return Results.BadRequest(new { error = "Unknown payment simulation." });
+    if (!app.Configuration.GetValue<bool>("Demo:EnablePaymentSimulation"))
+        return Results.BadRequest(new { error = "Payment simulation is disabled on this server." });
+    return CreateOrder(request, engine);
+})
+    .WithSummary("Create a local demo order with a simulated payment failure");
+
+static IResult CreateOrder(CreateOrderRequest request, OrderSagaEngine engine)
 {
     try
     {
@@ -103,7 +122,7 @@ app.MapPost("/orders", (
             detail: ex.Message,
             statusCode: StatusCodes.Status502BadGateway);
     }
-});
+}
 
 app.MapGet("/orders", (OrderSagaStore store) =>
     Results.Ok(store.SagasByOrderId.Values.OrderByDescending(s => s.CreatedAt)));

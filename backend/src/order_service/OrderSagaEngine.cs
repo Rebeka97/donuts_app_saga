@@ -30,6 +30,8 @@ public sealed class OrderSagaEngine
             throw new ArgumentException("Order must contain at least one item.", nameof(request));
         if (request.TotalAmount <= 0)
             throw new ArgumentException("TotalAmount must be greater than zero.", nameof(request));
+        if (!PaymentSimulations.IsValid(request.PaymentSimulation))
+            throw new ArgumentException("Unknown payment simulation.", nameof(request));
 
         var now = _timeProvider.GetUtcNow();
         var orderId = Guid.NewGuid();
@@ -46,6 +48,7 @@ public sealed class OrderSagaEngine
             CreatedAt = now,
             StepTimeoutAt = stepTimeout,
             SagaExpiresAt = sagaExpires,
+            PaymentSimulation = request.PaymentSimulation,
             UpdatedAt = now,
             State = SagaState.OrderCreated
         };
@@ -54,7 +57,8 @@ public sealed class OrderSagaEngine
             now,
             nameof(OrderCreatedEvent),
             saga.State,
-            $"Order created with total {request.TotalAmount:F2} and {saga.Items.Count} item(s)."));
+            $"Order created with total {request.TotalAmount:F2} and {saga.Items.Count} item(s)." +
+            (saga.PaymentSimulation is null ? "" : $" Payment simulation: {saga.PaymentSimulation}.")));
 
         var createdEvent = new OrderCreatedEvent(
             orderId,
@@ -124,7 +128,7 @@ public sealed class OrderSagaEngine
                 ExpiresAt: saga.StepTimeoutAt,
                 IdempotencyKey: paymentKey,
                 RetryCount: 0,
-                Payload: new ProcessPaymentPayload(saga.OrderId, saga.TotalAmount));
+                Payload: CreatePaymentPayload(saga));
             _store.Save(
                 saga,
                 OutboxMessage.Create(SagaRoutingKeys.PaymentProcess, command, now));
@@ -637,7 +641,7 @@ public sealed class OrderSagaEngine
                     saga.StepTimeoutAt,
                     saga.PaymentIdempotencyKey ?? $"pay:{saga.SagaId}",
                     saga.RetryCount,
-                    new ProcessPaymentPayload(saga.OrderId, saga.TotalAmount)),
+                    CreatePaymentPayload(saga)),
                 now,
                 nextAttemptAt),
             SagaState.InventoryReleased => OutboxMessage.Create(
@@ -659,4 +663,12 @@ public sealed class OrderSagaEngine
             _ => null
         };
     }
+
+    private static ProcessPaymentPayload CreatePaymentPayload(OrderSagaRecord saga) =>
+        new(
+            saga.OrderId,
+            saga.TotalAmount,
+            SimulateFailure: saga.PaymentSimulation == PaymentSimulations.TransientFailure,
+            SimulateUnknownOutcome: saga.PaymentSimulation == PaymentSimulations.UnknownOutcome,
+            SimulatePermanentBusinessError: saga.PaymentSimulation == PaymentSimulations.PermanentFailure);
 }
