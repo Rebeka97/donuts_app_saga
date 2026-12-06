@@ -121,7 +121,7 @@ lifetime, and worker intervals are configurable. See
 From the repository root:
 
 ```powershell
-docker compose -f backend/docker-compose.yml up -d
+docker compose -f backend\docker-compose.yml up -d
 ```
 
 ### 2. Start the backend services
@@ -129,19 +129,19 @@ docker compose -f backend/docker-compose.yml up -d
 Run each command in its own terminal from the repository root:
 
 ```powershell
-dotnet run --project src/auth_service/AuthService.csproj -- --urls http://localhost:5104
+dotnet run --no-launch-profile --project .\backend\src\auth_service\AuthService.csproj -- --urls http://localhost:5104
 ```
 
 ```powershell
-dotnet run --project backend/src/inventory_service/InventoryService.csproj -- --urls http://localhost:5102
+dotnet run --no-launch-profile --project .\backend\src\inventory_service\InventoryService.csproj -- --urls http://localhost:5102
 ```
 
 ```powershell
-dotnet run --project backend/src/payment_service/PaymentService.csproj -- --urls http://localhost:5103
+dotnet run --no-launch-profile --project .\backend\src\payment_service\PaymentService.csproj -- --urls http://localhost:5103
 ```
 
 ```powershell
-dotnet run --project backend/src/order_service/OrderService.csproj -- --urls http://localhost:5101
+dotnet run --no-launch-profile --project .\backend\src\order_service\OrderService.csproj -- --urls http://localhost:5101
 ```
 
 Start RabbitMQ before the three Saga services. The fake payment provider is
@@ -149,9 +149,10 @@ enabled by default, so no payment-provider secret is needed for local runs.
 
 ### 3. Start the Flutter app
 
-In another terminal:
+In another terminal, from the repository root:
 
 ```powershell
+cd frontend
 flutter pub get
 flutter run
 ```
@@ -161,16 +162,25 @@ web when the services run on the same machine. For the Android emulator, use
 `10.0.2.2` instead of `localhost` in the client API base URLs; for a physical
 device, use the development computer's LAN IP address.
 
+Product images are served by InventoryService rather than bundled with the
+Flutter app. If the service is unreachable, the app displays a placeholder.
+
 The local demo account is documented in
 [`backend/README.md`](./backend/README.md). It is for local evaluation only.
 
 ## Run tests
 
-From the repository root:
+From the repository root, run the Flutter tests:
 
 ```powershell
+cd frontend
 flutter test
-dotnet test tests/donut_saga_tests/DonutSaga.Tests.csproj
+```
+
+In another terminal at the repository root, run the backend tests:
+
+```powershell
+dotnet test backend/tests/donut_saga_tests/DonutSaga.Tests.csproj
 ```
 
 The .NET tests exercise Saga success, stock and payment failures, compensation,
@@ -180,18 +190,22 @@ provider behavior without requiring a live payment account.
 ## Repository layout
 
 ```text
-lib/                         Flutter application
-packages/                    Dart client/repository packages
-test/                        Flutter widget tests
+frontend/
+  lib/                       Flutter application
+  packages/                  Dart client/repository packages
+  test/                      Flutter widget tests
+  android/, ios/, ...        Platform projects
 backend/
+  DonutSaga.sln              .NET solution
   docker-compose.yml         Local RabbitMQ
   src/
+    auth_service/            Local authentication API
     building_blocks/         Shared messaging and Saga contracts
     order_service/           Order orchestration and watchdog
     inventory_service/       Stock reservation and compensation
     payment_service/         Payment provider and reconciliation
-src/auth_service/            Local authentication API
-tests/donut_saga_tests/      .NET end-to-end and provider tests
+  tests/donut_saga_tests/    .NET end-to-end and provider tests
+  legacy/src/                Original starter service projects
 ```
 
 ## Configuration and operational endpoints

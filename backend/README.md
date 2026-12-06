@@ -4,22 +4,21 @@ The runnable saga services are in `backend/src`. Start each service in a
 separate terminal from the repository root:
 
 ```powershell
-docker compose -f backend/docker-compose.yml up -d
-dotnet run --project backend/src/inventory_service/InventoryService.csproj -- --urls http://localhost:5102
-dotnet run --project backend/src/payment_service/PaymentService.csproj -- --urls http://localhost:5103
-dotnet run --project backend/src/order_service/OrderService.csproj -- --urls http://localhost:5101
+docker compose -f backend\docker-compose.yml up -d
+dotnet run --no-launch-profile --project .\backend\src\inventory_service\InventoryService.csproj -- --urls http://localhost:5102
+dotnet run --no-launch-profile --project .\backend\src\payment_service\PaymentService.csproj -- --urls http://localhost:5103
+dotnet run --no-launch-profile --project .\backend\src\order_service\OrderService.csproj -- --urls http://localhost:5101
 ```
 
 They listen on ports 5102, 5103, and 5101 respectively. Start Inventory and
 Payment before submitting an order to Order. The active Saga APIs are in
-`backend/src`. At the repository root, `src/auth_service` is the runnable
-authentication API; the other root `src/` service projects are starter
-templates and do not expose the Saga endpoints.
+`backend/src`. The original starter service projects are retained under
+`backend/legacy/src` and do not expose the Saga endpoints.
 
-The authentication API is in `src/auth_service` and listens on port 5104:
+The authentication API is in `backend/src/auth_service` and listens on port 5104:
 
 ```powershell
-dotnet run --project src/auth_service/AuthService.csproj -- --urls http://localhost:5104
+dotnet run --no-launch-profile --project .\backend\src\auth_service\AuthService.csproj -- --urls http://localhost:5104
 ```
 
 Each stateful service uses its own SQLite database in its project directory:
@@ -176,7 +175,7 @@ Invoke-RestMethod http://localhost:5101/orders/operations/attention -Headers $he
 Run the end-to-end scenarios from the repository root:
 
 ```powershell
-dotnet test tests/donut_saga_tests/DonutSaga.Tests.csproj -p:BaseOutputPath=.temp-e2e-build\
+dotnet test backend/tests/donut_saga_tests/DonutSaga.Tests.csproj
 ```
 
 AuthService creates a demo account on first startup if it does not already
