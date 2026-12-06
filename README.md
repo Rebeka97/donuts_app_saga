@@ -162,8 +162,9 @@ web when the services run on the same machine. For the Android emulator, use
 `10.0.2.2` instead of `localhost` in the client API base URLs; for a physical
 device, use the development computer's LAN IP address.
 
-Product images are served by InventoryService rather than bundled with the
-Flutter app. If the service is unreachable, the app displays a placeholder.
+Product images are loaded from Firebase Storage through InventoryService.
+If the service or Firebase is unavailable, the app displays a placeholder.
+Bucket configuration is documented in [backend/README.md](./backend/README.md).
 
 The local demo account is documented in
 [`backend/README.md`](./backend/README.md). It is for local evaluation only.

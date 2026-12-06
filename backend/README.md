@@ -33,6 +33,14 @@ processed-command idempotency results. PaymentService persists payment records
 and their idempotency keys, including status changes made by cancellation or
 reconciliation endpoints.
 
+Product images come from the public root PNG objects in Firebase Storage.
+InventoryService proxies the images to the Flutter client, so browsers do not
+need Firebase Storage CORS configuration. The bucket name is configured with
+`FirebaseStorage:Bucket` in `appsettings.json` (or
+`FirebaseStorage__Bucket` as an environment variable). No Firebase credentials
+are needed for these publicly readable images; uploads and admin access remain
+separate. If Firebase is unavailable or denies access, images show a placeholder.
+
 Inventory starts each donut at 100 pieces by default. To set individual
 starting quantities, edit `Inventory:InitialQuantities` in
 `backend/src/inventory_service/appsettings.json`, using the exact donut name as

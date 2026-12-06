@@ -11,6 +11,7 @@ var connectionString = builder.Configuration.GetConnectionString("Inventory")
 builder.Services.Configure<SagaOptions>(builder.Configuration.GetSection(SagaOptions.SectionName));
 builder.Services.Configure<RabbitMqOptions>(builder.Configuration.GetSection(RabbitMqOptions.SectionName));
 builder.Services.Configure<InventoryOptions>(builder.Configuration.GetSection(InventoryOptions.SectionName));
+builder.Services.AddHttpClient("firebaseImages", client => client.Timeout = TimeSpan.FromSeconds(15));
 builder.Services.AddDbContextFactory<InventoryDbContext>(options =>
     options.UseSqlite(connectionString));
 builder.Services.AddSingleton(TimeProvider.System);
@@ -31,6 +32,9 @@ builder.Services.AddCors(options =>
 });
 
 var app = builder.Build();
+var imageBucket = app.Configuration["FirebaseStorage:Bucket"];
+if (string.IsNullOrWhiteSpace(imageBucket))
+    throw new InvalidOperationException("FirebaseStorage:Bucket must be configured.");
 var operatorToken = app.Configuration["Operations:ApiToken"];
 if (string.IsNullOrWhiteSpace(operatorToken))
     app.Logger.LogWarning("Operations:ApiToken is not configured; operator endpoints will return 503.");
@@ -49,9 +53,47 @@ await OutboxMessage.EnsureColumnAsync(
 app.Services.GetRequiredService<InventoryStore>();
 
 app.UseCors();
-app.UseStaticFiles();
 
 app.MapGet("/health", () => Results.Ok(new { service = "InventoryService", status = "Healthy" }));
+
+app.MapGet("/images/{fileName}", async (
+    string fileName,
+    InventoryStore store,
+    IHttpClientFactory clients,
+    HttpContext context,
+    ILogger<InventoryStore> logger,
+    CancellationToken cancellationToken) =>
+{
+    if (!store.Catalog.Any(item => string.Equals(item.Picture, fileName, StringComparison.Ordinal)))
+        return Results.NotFound();
+
+    var url = $"https://firebasestorage.googleapis.com/v0/b/{Uri.EscapeDataString(imageBucket)}/o/{Uri.EscapeDataString(fileName)}?alt=media";
+    try
+    {
+        var response = await clients.CreateClient("firebaseImages").GetAsync(
+            url, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        if (!response.IsSuccessStatusCode)
+        {
+            logger.LogWarning("Firebase image {FileName} returned HTTP {StatusCode}.", fileName, (int)response.StatusCode);
+            response.Dispose();
+            return Results.StatusCode(StatusCodes.Status502BadGateway);
+        }
+
+        context.Response.RegisterForDispose(response);
+        var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        return Results.Stream(stream, response.Content.Headers.ContentType?.ToString() ?? "application/octet-stream");
+    }
+    catch (HttpRequestException exception)
+    {
+        logger.LogError(exception, "Could not retrieve Firebase image {FileName}.", fileName);
+        return Results.StatusCode(StatusCodes.Status502BadGateway);
+    }
+    catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
+    {
+        logger.LogWarning(exception, "Timed out retrieving Firebase image {FileName}.", fileName);
+        return Results.StatusCode(StatusCodes.Status504GatewayTimeout);
+    }
+});
 
 app.MapGet("/inventory", (InventoryStore store) =>
     Results.Ok(store.Items.Values.OrderBy(i => i.Name)));

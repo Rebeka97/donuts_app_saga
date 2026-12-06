@@ -82,6 +82,12 @@ public sealed class InventoryStore
             var stockChanged = false;
             foreach (var storedItem in storedItems)
             {
+                if (storedItem.Name == "Gingerbread Spice" && storedItem.Picture == "cinnamon_roll_twist.png")
+                {
+                    storedItem.Picture = "gingerbread_spice.png";
+                    stockChanged = true;
+                }
+
                 var targetInitialQuantity = GetInitialQuantity(storedItem.Name);
                 var quantityDelta = targetInitialQuantity - storedItem.InitialQuantity;
                 var updatedAvailableQuantity = checked(storedItem.AvailableQuantity + quantityDelta);
@@ -252,7 +258,7 @@ public sealed class InventoryStore
         CreateDonut(10, "Ghostly Green", "ghostly_green.png", 5.99m,
             "A spooktacular surprise that pops in every bite! This Halloween special donut features a smooth vanilla cream filling laced with popping candy, topped with a neon green glaze, dark green slime droplets, and chewy sour apple jelly cubes.",
             new DonutMacros(390, 20, 162, 208)),
-        CreateDonut(26, "Gingerbread Spice", "cinnamon_roll_twist.png", 5.99m,
+        CreateDonut(26, "Gingerbread Spice", "gingerbread_spice.png", 5.99m,
             "Bring the warmth and magic of the holidays straight to your heart! This artisanal donut is filled with a rich, spiced gingerbread cream, coated in a glossy spiced caramel glaze, and decorated with crunchy cookie crumbles and adorable miniature gingerbread figures.",
             new DonutMacros(430, 24, 26, 200)),
         CreateDonut(20, "Strawberry Dream", "strawberry_dream.png", 5.55m,

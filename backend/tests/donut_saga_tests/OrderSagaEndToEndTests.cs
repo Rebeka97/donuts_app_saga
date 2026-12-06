@@ -74,6 +74,37 @@ public sealed class OrderSagaEndToEndTests
     }
 
     [Fact]
+    public async Task Catalog_images_are_proxied_from_firebase_with_cors()
+    {
+        var imageResponse = new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new ByteArrayContent([1, 2, 3])
+        };
+        imageResponse.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("image/png");
+        var handler = new SequenceHttpMessageHandler(
+            imageResponse,
+            new HttpResponseMessage(HttpStatusCode.Forbidden));
+        using var rig = new SagaTestRig(PaymentSimulation.None, imageHandler: handler);
+        var catalog = await rig.InventoryClient.GetFromJsonAsync<JsonElement[]>("/donuts");
+        var gingerbread = catalog!.Single(item => item.GetProperty("name").GetString() == "Gingerbread Spice");
+        Assert.EndsWith("/images/gingerbread_spice.png", gingerbread.GetProperty("picture").GetString());
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/images/gingerbread_spice.png");
+        request.Headers.Add("Origin", "http://localhost:5000");
+        using var response = await rig.InventoryClient.SendAsync(request);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("image/png", response.Content.Headers.ContentType!.MediaType);
+        Assert.Equal(new byte[] { 1, 2, 3 }, await response.Content.ReadAsByteArrayAsync());
+        Assert.Equal("*", response.Headers.GetValues("Access-Control-Allow-Origin").Single());
+        Assert.Contains("gingerbread_spice.png", handler.Requests.Single().Path);
+
+        using var missing = await rig.InventoryClient.GetAsync("/images/not-in-catalog.png");
+        Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+        using var upstreamFailure = await rig.InventoryClient.GetAsync("/images/gingerbread_spice.png");
+        Assert.Equal(HttpStatusCode.BadGateway, upstreamFailure.StatusCode);
+        Assert.Equal(2, handler.Requests.Count);
+    }
+
+    [Fact]
     public async Task Increasing_initial_stock_preserves_existing_order_reservations()
     {
         var databaseDirectory = Path.Combine(
@@ -102,6 +133,17 @@ public sealed class OrderSagaEndToEndTests
                     AvailableQuantity = 47,
                     ReservedQuantity = 3
                 });
+                database.StockItems.Add(new InventoryStockEntity
+                {
+                    DonutId = Guid.Parse("11111111-1111-1111-1111-111111111126"),
+                    Name = "Gingerbread Spice",
+                    Description = "Existing test stock",
+                    Picture = "cinnamon_roll_twist.png",
+                    Price = 5.99m,
+                    InitialQuantity = 100,
+                    AvailableQuantity = 98,
+                    ReservedQuantity = 2
+                });
                 await database.SaveChangesAsync();
             }
 
@@ -113,7 +155,11 @@ public sealed class OrderSagaEndToEndTests
             client.DefaultRequestHeaders.Authorization =
                 new AuthenticationHeaderValue("Bearer", SagaTestRig.OperatorToken);
             var items = await client.GetFromJsonAsync<DonutStockItem[]>("/inventory");
-            var stock = Assert.Single(items!);
+            var stock = Assert.Single(items!, item => item.Name == "Blood Orange Blaze");
+            var gingerbread = Assert.Single(items!, item => item.Name == "Gingerbread Spice");
+            Assert.Equal("gingerbread_spice.png", gingerbread.Picture);
+            Assert.Equal(98, gingerbread.AvailableQuantity);
+            Assert.Equal(2, gingerbread.ReservedQuantity);
 
             Assert.Equal(100, stock.InitialQuantity);
             Assert.Equal(97, stock.AvailableQuantity);
@@ -121,13 +167,15 @@ public sealed class OrderSagaEndToEndTests
             Assert.Equal(new DonutMacros(375, 16, 144, 216), stock.Macros);
 
             await using var upgradedDatabase = new InventoryDbContext(databaseOptions);
-            var upgradedStock = await upgradedDatabase.StockItems.SingleAsync();
+            var upgradedStock = await upgradedDatabase.StockItems.SingleAsync(item => item.Name == "Blood Orange Blaze");
             Assert.Equal(375, upgradedStock.Calories);
             Assert.Equal(16, upgradedStock.Protein);
             Assert.Equal(144, upgradedStock.Fat);
             Assert.Equal(216, upgradedStock.Carbs);
             Assert.Equal(97, upgradedStock.AvailableQuantity);
             Assert.Equal(3, upgradedStock.ReservedQuantity);
+            Assert.Equal("gingerbread_spice.png", (await upgradedDatabase.StockItems.SingleAsync(
+                item => item.Name == "Gingerbread Spice")).Picture);
         }
         finally
         {
@@ -895,7 +943,8 @@ internal sealed class SagaTestRig : IDisposable
         IReadOnlyDictionary<string, int>? initialQuantities = null,
         bool enablePaymentSimulation = false,
         bool dropInitialPayment = false,
-        IIncidentEmailSender? emailSender = null)
+        IIncidentEmailSender? emailSender = null,
+        HttpMessageHandler? imageHandler = null)
     {
         _databaseDirectory = Path.Combine(
             Path.GetTempPath(),
@@ -930,7 +979,8 @@ internal sealed class SagaTestRig : IDisposable
         _inventoryFactory = new InventoryApplicationFactory(
             Path.Combine(_databaseDirectory, "inventory.db"),
             _transport,
-            initialQuantities);
+            initialQuantities,
+            imageHandler);
         _paymentFactory = new PaymentApplicationFactory(
             Path.Combine(_databaseDirectory, "payments.db"),
             _transport,
@@ -1155,7 +1205,8 @@ internal sealed record AuditEntrySnapshot(string EventType, SagaState? StateAfte
 internal sealed class InventoryApplicationFactory(
     string databasePath,
     InMemoryEventTransport transport,
-    IReadOnlyDictionary<string, int>? initialQuantities = null)
+    IReadOnlyDictionary<string, int>? initialQuantities = null,
+    HttpMessageHandler? imageHandler = null)
     : WebApplicationFactory<InventoryService.IntegrationTestMarker>
 {
     protected override void ConfigureWebHost(IWebHostBuilder builder)
@@ -1186,6 +1237,8 @@ internal sealed class InventoryApplicationFactory(
                 options.UseSqlite($"Data Source={databasePath}"));
             services.RemoveAll<IEventTransport>();
             services.AddSingleton<IEventTransport>(transport);
+            if (imageHandler is not null)
+                services.AddHttpClient("firebaseImages").ConfigurePrimaryHttpMessageHandler(() => imageHandler);
             services.Configure<RabbitMqOptions>(options => options.OutboxPollIntervalMs = 10);
         });
     }
