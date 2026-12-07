@@ -12,6 +12,7 @@ public static class SagaRoutingKeys
     public const string PaymentFailed = "payment.failed";
     public const string PaymentCancel = "payment.cancel";
     public const string PaymentCancelled = "payment.cancelled";
+    public const string SagaRetryScheduled = "saga.retry-scheduled";
     public const string SagaNeedsAttention = "saga.needs-attention";
     public const string SagaInconsistent = "saga.inconsistent";
 }
@@ -100,6 +101,15 @@ public sealed record PaymentCancelledEvent(
     bool Succeeded,
     bool BestEffortAccepted,
     string? Note,
+    DateTimeOffset OccurredAt);
+
+public sealed record SagaRetryScheduledEvent(
+    Guid OrderId,
+    Guid SagaId,
+    string Step,
+    int Attempt,
+    int MaxRetries,
+    string Reason,
     DateTimeOffset OccurredAt);
 
 public sealed record SagaNeedsAttentionEvent(

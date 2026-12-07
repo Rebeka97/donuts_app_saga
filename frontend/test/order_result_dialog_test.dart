@@ -38,7 +38,12 @@ void main() {
     await tester.pumpAndSettle();
     expect(sentOrder!['paymentSimulation'], 'transient');
     expect(requestUri!.path, '/orders/simulate-payment');
-    expect(find.text('Order received'), findsOneWidget);
+    expect(find.text('Order processing'), findsOneWidget);
+    expect(find.byIcon(Icons.schedule), findsOneWidget);
+    expect(
+      find.textContaining('Payment has not been confirmed.'),
+      findsOneWidget,
+    );
     expect(
       find.textContaining('Follow its status in Order History.'),
       findsOneWidget,
@@ -66,6 +71,39 @@ void main() {
 
     expect(find.text('Order not placed'), findsOneWidget);
     expect(find.textContaining('HTTP 404'), findsOneWidget);
+    expect(cartCubit.state.items, hasLength(1));
+    await tester.pumpWidget(const SizedBox.shrink());
+    client.close();
+    await cartCubit.close();
+  });
+
+  testWidgets('disabled simulation explains how to enable it', (tester) async {
+    final cartCubit = _cartWithDonut();
+    final client = MockClient(
+      (_) async => http.Response(
+        '{"error":"Payment simulation is disabled on this server."}',
+        400,
+      ),
+    );
+    await tester.pumpWidget(
+      BlocProvider.value(
+        value: cartCubit,
+        child: MaterialApp(home: CartScreen(httpClient: client)),
+      ),
+    );
+    await tester.tap(find.text('Simulate payment failure'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Permanent payment failure'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Place Order'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Order not placed'), findsOneWidget);
+    expect(
+      find.textContaining('Demo__EnablePaymentSimulation=true'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Your cart is unchanged.'), findsOneWidget);
     expect(cartCubit.state.items, hasLength(1));
     await tester.pumpWidget(const SizedBox.shrink());
     client.close();

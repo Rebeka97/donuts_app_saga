@@ -98,7 +98,8 @@ class _CartScreenState extends State<CartScreen> {
 
     try {
       var successMessage = widget.onCheckout == null
-          ? 'Your order has been received.'
+          ? 'Your order is being processed. Payment has not been confirmed. '
+                'Follow its status in Order History.'
           : 'Your order has been placed successfully.';
       if (widget.onCheckout != null) {
         await widget.onCheckout!(state);
@@ -135,12 +136,24 @@ class _CartScreenState extends State<CartScreen> {
         if (!context.mounted) return;
 
         if (response.statusCode < 200 || response.statusCode >= 300) {
-          await _showOrderResult(
-            context,
-            succeeded: false,
-            message:
-                'The server could not accept your order (HTTP ${response.statusCode}). ${response.body}',
-          );
+          var message =
+              'The server could not accept your order (HTTP ${response.statusCode}). ${response.body}';
+          if (_paymentSimulation != null && response.statusCode == 400) {
+            try {
+              final error = jsonDecode(response.body);
+              if (error is Map<String, dynamic> &&
+                  error['error'] ==
+                      'Payment simulation is disabled on this server.') {
+                message =
+                    'Payment simulation is disabled. Start OrderService with '
+                    'Demo__EnablePaymentSimulation=true, then place the order again. '
+                    'See the backend README for instructions.';
+              }
+            } on FormatException catch (error) {
+              debugPrint('Could not parse order error response: $error');
+            }
+          }
+          await _showOrderResult(context, succeeded: false, message: message);
           return;
         }
 
@@ -148,10 +161,9 @@ class _CartScreenState extends State<CartScreen> {
           final decoded = jsonDecode(response.body);
           if (decoded is Map<String, dynamic>) {
             final orderId = decoded['orderId'];
-            final sagaState = decoded['state'];
-            if (orderId != null || sagaState != null) {
+            if (orderId != null) {
               successMessage =
-                  'Your order has been received${orderId != null ? ' (#$orderId)' : ''}${sagaState != null ? ' — $sagaState' : ''}. Follow its status in Order History.';
+                  'Your order (#$orderId) is being processed. Payment has not been confirmed. Follow its status in Order History.';
             }
           }
         } on FormatException catch (error) {
@@ -181,7 +193,10 @@ class _CartScreenState extends State<CartScreen> {
     required bool succeeded,
     required String message,
   }) {
-    final color = succeeded
+    final pending = succeeded && widget.onCheckout == null;
+    final color = pending
+        ? AppColors.blue
+        : succeeded
         ? AppColors.pink
         : Theme.of(context).colorScheme.error;
 
@@ -189,15 +204,17 @@ class _CartScreenState extends State<CartScreen> {
       context: context,
       builder: (dialogContext) => AlertDialog(
         icon: Icon(
-          succeeded ? Icons.check_circle_outline : Icons.error_outline,
+          pending
+              ? Icons.schedule
+              : succeeded
+              ? Icons.check_circle_outline
+              : Icons.error_outline,
           color: color,
           size: 52,
         ),
         title: Text(
           succeeded
-              ? (widget.onCheckout == null
-                    ? 'Order received'
-                    : 'Order confirmed')
+              ? (pending ? 'Order processing' : 'Order confirmed')
               : 'Order not placed',
         ),
         content: Text(

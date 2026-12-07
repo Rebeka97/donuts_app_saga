@@ -29,7 +29,8 @@ public sealed class OrderMessageConsumer : InboxConsumer<OrderDbContext>
         SagaRoutingKeys.PaymentCompleted,
         SagaRoutingKeys.PaymentFailed,
         SagaRoutingKeys.PaymentCancelled,
-        SagaRoutingKeys.InventoryReleased
+        SagaRoutingKeys.InventoryReleased,
+        SagaRoutingKeys.SagaRetryScheduled
     ];
 
     protected override Task HandleMessageAsync(
@@ -56,6 +57,9 @@ public sealed class OrderMessageConsumer : InboxConsumer<OrderDbContext>
                 break;
             case SagaRoutingKeys.InventoryReleased:
                 _engine.HandleInventoryReleased(Deserialize<InventoryReleasedEvent>(message.Body));
+                break;
+            case SagaRoutingKeys.SagaRetryScheduled:
+                _engine.HandleRetryScheduled(Deserialize<SagaRetryScheduledEvent>(message.Body));
                 break;
             default:
                 throw new InvalidOperationException($"Unsupported order event route '{message.RoutingKey}'.");

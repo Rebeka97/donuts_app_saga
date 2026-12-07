@@ -165,6 +165,10 @@ app.MapPost("/orders/{orderId:guid}/resolve-attention", (
     {
         return Results.BadRequest(new { error = ex.Message });
     }
+    catch (InvalidOperationException ex)
+    {
+        return Results.Conflict(new { error = ex.Message });
+    }
 }).RequireOperatorToken(operatorToken);
 
 app.MapGet("/orders/operations/attention", (OrderSagaStore store) =>
@@ -186,7 +190,8 @@ app.MapGet("/orders/operations/incidents", (bool? includeResolved, OrderSagaStor
 app.MapGet("/orders/{orderId:guid}/retries", (Guid orderId, OrderSagaStore store) =>
     store.TryGetByOrderId(orderId, out var saga)
         ? Results.Ok(saga.AuditTrail.Where(entry =>
-            entry.EventType.Contains("Retry", StringComparison.OrdinalIgnoreCase)))
+            entry.EventType.Contains("Retry", StringComparison.OrdinalIgnoreCase) ||
+            entry.EventType.Contains("Retries", StringComparison.OrdinalIgnoreCase)))
         : Results.NotFound())
     .RequireOperatorToken(operatorToken);
 

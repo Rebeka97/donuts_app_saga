@@ -190,6 +190,18 @@ class _OrderCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final statusDescription = switch (order.status) {
+      'OrderCreated' => 'Processing has started; payment is not confirmed.',
+      'InventoryReserved' ||
+      'PaymentCompleted' ||
+      'InventoryReleased' => 'Processing is not complete.',
+      'Cancelled' => 'Order failed or was cancelled.',
+      'NeedsAttention' =>
+        'Order requires operator attention; it is not complete.',
+      'Inconsistent' =>
+        'Order has a conflicting state and requires investigation.',
+      _ => null,
+    };
     final statusColor = switch (order.status) {
       'Completed' => Colors.green.shade700,
       'Cancelled' || 'Inconsistent' => Colors.red.shade700,
@@ -213,6 +225,14 @@ class _OrderCard extends StatelessWidget {
               Text(
                 '${AppStrings.price(order.totalAmount)} · ${order.createdAtLabel}',
               ),
+              if (statusDescription != null)
+                Text(
+                  statusDescription,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: AppColors.mutedText,
+                  ),
+                ),
               if (order.items.isNotEmpty)
                 Text(
                   order.items

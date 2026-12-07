@@ -144,10 +144,32 @@ public sealed class OrderSagaEngine
 
         lock (saga)
         {
+            if (saga.State == SagaState.Cancelled)
+            {
+                saga.AuditTrail.Add(new AuditLogEntry(
+                    now,
+                    nameof(InventoryReservationFailedEvent),
+                    saga.State,
+                    $"Ignored reservation failure after cancellation: {evt.Reason}"));
+                _store.Save(saga);
+                return null;
+            }
+
             if (saga.IsTerminal)
             {
                 RecordInconsistent(saga, nameof(InventoryReservationFailedEvent),
                     $"Received InventoryReservationFailedEvent in terminal state {saga.State}: {evt.Reason}", now);
+                return null;
+            }
+
+            if (saga.State != SagaState.OrderCreated)
+            {
+                saga.AuditTrail.Add(new AuditLogEntry(
+                    now,
+                    nameof(InventoryReservationFailedEvent),
+                    saga.State,
+                    $"Ignored out-of-order inventory reservation failure in state {saga.State}: {evt.Reason}"));
+                _store.Save(saga);
                 return null;
             }
 
@@ -173,10 +195,31 @@ public sealed class OrderSagaEngine
 
         lock (saga)
         {
+            if (saga.State == SagaState.NeedsAttention)
+            {
+                RecordAttentionObservation(saga, nameof(PaymentCompletedEvent),
+                    $"Payment reported successful (tx={evt.ExternalTransactionId}); operator review required.", now);
+                return;
+            }
+
             if (saga.IsTerminal)
             {
                 RecordInconsistent(saga, nameof(PaymentCompletedEvent),
                     $"Received PaymentCompletedEvent (tx={evt.ExternalTransactionId}) in terminal state {saga.State}.", now);
+                return;
+            }
+
+            if (saga.State != SagaState.InventoryReserved)
+            {
+                var previousState = saga.State;
+                saga.State = SagaState.NeedsAttention;
+                saga.ExternalTransactionId = evt.ExternalTransactionId;
+                saga.FailureReason = $"Payment succeeded unexpectedly while Saga was in {previousState}.";
+                saga.UpdatedAt = now;
+                saga.AuditTrail.Add(new AuditLogEntry(
+                    now, nameof(PaymentCompletedEvent), saga.State, saga.FailureReason));
+                SaveNeedsAttention(
+                    saga, previousState, nameof(PaymentCompletedEvent), saga.FailureReason, now);
                 return;
             }
 
@@ -201,6 +244,13 @@ public sealed class OrderSagaEngine
 
         lock (saga)
         {
+            if (saga.State == SagaState.NeedsAttention)
+            {
+                RecordAttentionObservation(saga, nameof(PaymentFailedEvent),
+                    $"Payment failure reported (unknownOutcome={evt.WasUnknownOutcome}): {evt.Reason}", now);
+                return null;
+            }
+
             if (saga.IsTerminal)
             {
                 RecordInconsistent(saga, nameof(PaymentFailedEvent),
@@ -208,10 +258,19 @@ public sealed class OrderSagaEngine
                 return null;
             }
 
+            if (saga.State != SagaState.InventoryReserved)
+            {
+                saga.AuditTrail.Add(new AuditLogEntry(
+                    now, nameof(PaymentFailedEvent), saga.State,
+                    $"Ignored out-of-order payment failure in state {saga.State}: {evt.Reason}"));
+                _store.Save(saga);
+                return null;
+            }
+
             saga.FailureReason = evt.Reason;
             saga.UpdatedAt = now;
 
-            if (evt.WasUnknownOutcome || evt.ErrorKind == ErrorKind.PermanentBusinessError)
+            if (evt.WasUnknownOutcome)
             {
                 saga.State = SagaState.NeedsAttention;
                 saga.AuditTrail.Add(new AuditLogEntry(
@@ -224,10 +283,7 @@ public sealed class OrderSagaEngine
                     SagaState.InventoryReserved,
                     nameof(PaymentFailedEvent),
                     evt.Reason,
-                    now,
-                    evt.WasUnknownOutcome
-                        ? CreatePaymentCancellationCommand(saga, evt.Reason, now)
-                        : null);
+                    now);
                 return null;
             }
 
@@ -260,6 +316,13 @@ public sealed class OrderSagaEngine
 
         lock (saga)
         {
+            if (saga.State == SagaState.NeedsAttention)
+            {
+                RecordAttentionObservation(saga, nameof(PaymentCancelledEvent),
+                    $"Payment cancellation result (succeeded={evt.Succeeded}): {evt.Note}", now);
+                return null;
+            }
+
             if (saga.IsTerminal)
             {
                 RecordInconsistent(
@@ -290,7 +353,7 @@ public sealed class OrderSagaEngine
                 return null;
             }
 
-            if (saga.State is not (SagaState.InventoryReserved or SagaState.NeedsAttention))
+            if (saga.State != SagaState.InventoryReserved)
             {
                 saga.AuditTrail.Add(new AuditLogEntry(
                     now,
@@ -337,6 +400,24 @@ public sealed class OrderSagaEngine
 
         lock (saga)
         {
+            if (saga.State == SagaState.NeedsAttention)
+            {
+                RecordAttentionObservation(saga, nameof(InventoryReleasedEvent),
+                    $"Inventory release result (succeeded={evt.Succeeded}): {evt.Note}", now);
+                return;
+            }
+
+            if (saga.State == SagaState.Cancelled && evt.Succeeded)
+            {
+                saga.AuditTrail.Add(new AuditLogEntry(
+                    now,
+                    nameof(InventoryReleasedEvent),
+                    saga.State,
+                    $"Ignored repeated successful inventory release: {evt.Note}"));
+                _store.Save(saga);
+                return;
+            }
+
             if (saga.IsTerminal)
             {
                 RecordInconsistent(saga, nameof(InventoryReleasedEvent),
@@ -472,6 +553,11 @@ public sealed class OrderSagaEngine
                     saga.State = SagaState.NeedsAttention;
                     saga.FailureReason = $"No automatic recovery is defined for timed-out state {previousState}.";
                     saga.UpdatedAt = now;
+                    saga.AuditTrail.Add(new AuditLogEntry(
+                        now,
+                        "WatchdogRecoveryUnavailable",
+                        saga.State,
+                        saga.FailureReason));
                     SaveNeedsAttention(
                         saga,
                         previousState,
@@ -488,18 +574,73 @@ public sealed class OrderSagaEngine
         return affectedCount;
     }
 
+    public void HandleRetryScheduled(SagaRetryScheduledEvent evt)
+    {
+        if (!_store.TryGetBySagaId(evt.SagaId, out var saga))
+            return;
+
+        lock (saga)
+        {
+            saga.AuditTrail.Add(new AuditLogEntry(
+                evt.OccurredAt,
+                nameof(SagaRetryScheduledEvent),
+                saga.State,
+                $"{evt.Step} retry {evt.Attempt}/{evt.MaxRetries} scheduled: {evt.Reason}"));
+            saga.UpdatedAt = _timeProvider.GetUtcNow();
+            _store.Save(saga);
+        }
+    }
+
     public bool TryResolveAttention(Guid orderId, ResolveAttentionRequest request, out OrderSagaRecord? updated)
     {
         updated = null;
         if (!_store.TryGetByOrderId(orderId, out var saga))
             return false;
 
-        if (request.TargetState is not (SagaState.Completed or SagaState.Cancelled or SagaState.Inconsistent))
-            throw new ArgumentException("TargetState must be Completed, Cancelled, or Inconsistent.", nameof(request));
+        if (request.TargetState is not (SagaState.Completed or SagaState.Cancelled or SagaState.Inconsistent or SagaState.InventoryReleased))
+            throw new ArgumentException("TargetState must be Completed, Cancelled, Inconsistent, or InventoryReleased.", nameof(request));
+        if (string.IsNullOrWhiteSpace(request.OperatorNote))
+            throw new ArgumentException("An operator note is required.", nameof(request));
 
         var now = _timeProvider.GetUtcNow();
         lock (saga)
         {
+            if (saga.State is not (SagaState.NeedsAttention or SagaState.Inconsistent))
+                throw new InvalidOperationException("Only a Saga requiring operator review can be resolved.");
+            if (request.TargetState == SagaState.Cancelled &&
+                (!request.PaymentNotChargedConfirmed || !request.NoInventoryReservationConfirmed))
+                throw new ArgumentException("Confirm that payment was not charged and no inventory is reserved, or resume inventory compensation.", nameof(request));
+            if (request.TargetState == SagaState.InventoryReleased &&
+                (!request.PaymentNotChargedConfirmed || !request.InventoryReservationConfirmed))
+                throw new ArgumentException("Confirm that payment was not charged and inventory was reserved before resuming compensation.", nameof(request));
+
+            if (request.TargetState == SagaState.InventoryReleased)
+            {
+                saga.State = SagaState.InventoryReleased;
+                saga.OperatorNote = request.OperatorNote;
+                saga.FailureReason = request.OperatorNote;
+                saga.RetryCount = 0;
+                saga.StepTimeoutAt = now.AddSeconds(Math.Max(5, _options.DefaultCommandTtlSeconds));
+                saga.SagaExpiresAt = now.AddSeconds(Math.Max(15, _options.MaxSagaLifetimeSeconds));
+                saga.UpdatedAt = now;
+                saga.AuditTrail.Add(new AuditLogEntry(
+                    now,
+                    "OperatorResumedCompensation",
+                    saga.State,
+                    $"Operator confirmed payment is not charged and resumed inventory release: {request.OperatorNote}"));
+                var command = new MessageEnvelope<ReleaseInventoryPayload>(
+                    Guid.NewGuid(),
+                    saga.SagaId,
+                    now,
+                    saga.StepTimeoutAt,
+                    $"release-inv:{saga.SagaId}",
+                    0,
+                    new ReleaseInventoryPayload(saga.OrderId, saga.Items, request.OperatorNote));
+                _store.Save(saga, OutboxMessage.Create(SagaRoutingKeys.InventoryRelease, command, now));
+                updated = saga;
+                return true;
+            }
+
             saga.State = request.TargetState;
             saga.OperatorNote = request.OperatorNote;
             saga.UpdatedAt = now;
@@ -515,8 +656,16 @@ public sealed class OrderSagaEngine
         }
     }
 
+    private void RecordAttentionObservation(OrderSagaRecord saga, string eventType, string details, DateTimeOffset now)
+    {
+        saga.AuditTrail.Add(new AuditLogEntry(now, eventType, saga.State, details));
+        saga.UpdatedAt = now;
+        _store.Save(saga);
+    }
+
     private void RecordInconsistent(OrderSagaRecord saga, string eventType, string details, DateTimeOffset now)
     {
+        var terminalState = saga.State;
         saga.State = SagaState.Inconsistent;
         saga.UpdatedAt = now;
         saga.AuditTrail.Add(new AuditLogEntry(
@@ -540,7 +689,7 @@ public sealed class OrderSagaEngine
                 new SagaInconsistentEvent(
                     saga.OrderId,
                     saga.SagaId,
-                    saga.State,
+                    terminalState,
                     eventType,
                     details,
                     now),
@@ -558,8 +707,7 @@ public sealed class OrderSagaEngine
         SagaState previousState,
         string incidentType,
         string details,
-        DateTimeOffset now,
-        OutboxMessageEntity? additionalOutboxMessage = null)
+        DateTimeOffset now)
     {
         var attentionEvent = OutboxMessage.Create(
             SagaRoutingKeys.SagaNeedsAttention,
@@ -570,9 +718,6 @@ public sealed class OrderSagaEngine
                 details,
                 now),
             now);
-        var outboxMessages = additionalOutboxMessage is null
-            ? new[] { attentionEvent }
-            : new[] { attentionEvent, additionalOutboxMessage };
         _store.SaveWithIncident(
             saga,
             new OperatorIncidentEntity
@@ -584,33 +729,13 @@ public sealed class OrderSagaEngine
                 Details = details,
                 CreatedAt = now
             },
-            outboxMessages);
+            attentionEvent);
         _logger.LogWarning(
             "Saga {SagaId} for order {OrderId} needs operator attention ({IncidentType}): {Details}",
             saga.SagaId,
             saga.OrderId,
             incidentType,
             details);
-    }
-
-    private OutboxMessageEntity CreatePaymentCancellationCommand(
-        OrderSagaRecord saga,
-        string reason,
-        DateTimeOffset now)
-    {
-        var command = new MessageEnvelope<CancelPaymentPayload>(
-            MessageId: Guid.NewGuid(),
-            SagaId: saga.SagaId,
-            CreatedAt: now,
-            ExpiresAt: now.AddSeconds(Math.Max(5, _options.DefaultCommandTtlSeconds)),
-            IdempotencyKey: $"cancel-pay:{saga.SagaId}",
-            RetryCount: 0,
-            Payload: new CancelPaymentPayload(
-                saga.OrderId,
-                saga.PaymentIdempotencyKey ?? $"pay:{saga.SagaId}",
-                reason,
-                IsBestEffort: true));
-        return OutboxMessage.Create(SagaRoutingKeys.PaymentCancel, command, now);
     }
 
     private static OutboxMessageEntity? CreateRecoveryCommand(

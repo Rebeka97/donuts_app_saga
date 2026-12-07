@@ -139,7 +139,8 @@ public sealed class InventoryStore
     public void PersistState(
         string? routingKey = null,
         object? eventPayload = null,
-        DateTimeOffset? nextAttemptAt = null)
+        DateTimeOffset? nextAttemptAt = null,
+        OutboxMessageEntity? additionalMessage = null)
     {
         using var database = _dbContextFactory.CreateDbContext();
         using var transaction = database.Database.BeginTransaction();
@@ -177,6 +178,8 @@ public sealed class InventoryStore
             database.Set<OutboxMessageEntity>().Add(
                 OutboxMessage.Create(routingKey, eventPayload, DateTimeOffset.UtcNow, nextAttemptAt));
         }
+        if (additionalMessage is not null)
+            database.Set<OutboxMessageEntity>().Add(additionalMessage);
 
         database.SaveChanges();
         transaction.Commit();

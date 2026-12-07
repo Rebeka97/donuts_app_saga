@@ -82,10 +82,10 @@ flowchart LR
 ### Failure and recovery
 
 - If stock is unavailable, the order is cancelled without charging the customer.
-- If payment fails transiently, it can be retried; a confirmed failure triggers
-  an inventory-release compensation and the order is cancelled.
-- Unknown payment outcomes and permanent business errors move the Saga to
-  `NeedsAttention` rather than retrying indefinitely.
+- Transient payment errors can be retried; a confirmed payment failure,
+  including a permanent decline, triggers inventory release and cancellation.
+- Unknown payment outcomes, failed compensation and unresolved timeouts move
+  the Saga to `NeedsAttention` rather than retrying indefinitely.
 - A watchdog checks timed-out, non-terminal Sagas and re-schedules recovery
   commands. If recovery is exhausted or the Saga lifetime expires, the Saga is
   escalated for review.
@@ -112,6 +112,7 @@ sequenceDiagram
     participant MQ as RabbitMQ
     participant Inventory as InventoryService
     participant Payment as PaymentService
+    actor Operator
 
     Customer->>App: Place order
     App->>Order: POST /orders
@@ -135,7 +136,7 @@ sequenceDiagram
             Payment->>MQ: payment.completed
             MQ-->>Order: PaymentCompletedEvent
             Order->>Order: Save Completed
-        else Known transient failure after retries
+        else Confirmed payment failure
             Payment->>MQ: payment.failed
             MQ-->>Order: PaymentFailedEvent
             Order->>Order: Save InventoryReleased and release command
@@ -145,27 +146,18 @@ sequenceDiagram
             Inventory->>MQ: inventory.released
             MQ-->>Order: InventoryReleasedEvent
             Order->>Order: Save Cancelled or NeedsAttention
-        else Unknown outcome or permanent business error
+        else Unknown payment outcome
             Payment->>MQ: payment.failed
             MQ-->>Order: PaymentFailedEvent
             Order->>Order: Save NeedsAttention and incident
-            opt Unknown outcome
-                Order->>MQ: payment.cancel
-                MQ-->>Payment: Best-effort cancellation
-                Payment->>Payment: Cancel or reconcile with provider
-                Payment->>MQ: payment.cancelled
-                MQ-->>Order: PaymentCancelledEvent
-                alt Cancellation confirmed
-                    Order->>MQ: inventory.release
-                    MQ-->>Inventory: Release inventory
-                    Inventory->>Inventory: Attempt to restore reserved stock
-                    Inventory->>MQ: inventory.released
-                    MQ-->>Order: InventoryReleasedEvent
-                    Order->>Order: Save Cancelled or NeedsAttention
-                else Cancellation not confirmed
-                    Order->>Order: Remain in NeedsAttention
-                end
-            end
+            Payment->>Payment: Reconcile provider status independently
+            Operator->>Payment: Check status or request best-effort cancellation
+            Operator->>Order: Confirm no charge and resume compensation
+            Order->>MQ: inventory.release
+            MQ-->>Inventory: Release inventory
+            Inventory->>MQ: inventory.released
+            MQ-->>Order: InventoryReleasedEvent
+            Order->>Order: Save Cancelled or NeedsAttention
         end
     end
     loop Track order
@@ -179,8 +171,9 @@ sequenceDiagram
 
 `InventoryReleased` is the current state name while the release command is
 being processed; stock is confirmed released only when the corresponding
-event succeeds. `NeedsAttention` may later be resolved by reconciliation or an
-operator. `PaymentCompleted` exists in the enum but is not assigned by the
+event succeeds. `NeedsAttention` is resumed or resolved only by an operator;
+provider inquiry can continue independently without advancing the Saga.
+`PaymentCompleted` exists in the enum but is not assigned by the
 current state machine: a successful payment moves directly to `Completed`.
 
 ```mermaid
@@ -190,15 +183,15 @@ stateDiagram-v2
     OrderCreated --> InventoryReserved: InventoryReservedEvent
     OrderCreated --> Cancelled: InventoryReservationFailedEvent
     InventoryReserved --> Completed: PaymentCompletedEvent
-    InventoryReserved --> InventoryReleased: PaymentFailedEvent - known transient failure
-    InventoryReserved --> NeedsAttention: PaymentFailedEvent - unknown or permanent
+    InventoryReserved --> InventoryReleased: PaymentFailedEvent - confirmed failure
+    InventoryReserved --> NeedsAttention: PaymentFailedEvent - unknown outcome
     InventoryReserved --> InventoryReserved: Watchdog retries payment
     InventoryReleased --> Cancelled: InventoryReleasedEvent - success
     InventoryReleased --> NeedsAttention: InventoryReleasedEvent - failure
     InventoryReleased --> InventoryReleased: Watchdog retries release
-    NeedsAttention --> InventoryReleased: PaymentCancelledEvent - confirmed
-    NeedsAttention --> NeedsAttention: Cancellation not confirmed
-    NeedsAttention --> Completed: Payment reconciled or operator resolution
+    NeedsAttention --> InventoryReleased: Operator resumes compensation
+    NeedsAttention --> NeedsAttention: Late events recorded for review
+    NeedsAttention --> Completed: Operator resolution
     NeedsAttention --> Cancelled: Operator resolution
     NeedsAttention --> Inconsistent: Operator resolution
     OrderCreated --> NeedsAttention: Watchdog exhausted or lifetime expired

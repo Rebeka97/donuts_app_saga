@@ -101,6 +101,10 @@ void main() {
     expect(find.text('attention-order'), findsOneWidget);
     expect(find.text('Completed'), findsOneWidget);
     expect(find.text('NeedsAttention'), findsOneWidget);
+    expect(
+      find.text('Order requires operator attention; it is not complete.'),
+      findsOneWidget,
+    );
     expect(find.text('2x Peanut Butter Pop'), findsOneWidget);
 
     await tester.tap(find.byType(ExpansionTile).first);

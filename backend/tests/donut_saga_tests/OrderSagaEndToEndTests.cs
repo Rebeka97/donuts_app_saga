@@ -230,14 +230,39 @@ public sealed class OrderSagaEndToEndTests
         Assert.Equal(PaymentStatus.Failed, payment.Status);
         Assert.Equal(1, payment.RetryCount);
 
+        var retries = await rig.OrderClient.GetFromJsonAsync<AuditEntrySnapshot[]>(
+            $"/orders/{saga.OrderId}/retries");
+        Assert.Contains(retries!, entry =>
+            entry.EventType == nameof(SagaRetryScheduledEvent) &&
+            entry.Details.Contains("Payment retry 1/1", StringComparison.Ordinal));
+
         var currentStock = await rig.GetDonutAsync();
         Assert.Equal(100, currentStock.AvailableQuantity);
         Assert.Equal(0, currentStock.ReservedQuantity);
     }
 
+    [Fact]
+    public async Task Inventory_retry_is_recorded_in_order_history()
+    {
+        using var rig = new SagaTestRig(PaymentSimulation.None);
+        var donut = await rig.GetDonutAsync();
+        using var fault = await rig.InventoryClient.PostAsJsonAsync(
+            "/inventory/simulate-fault",
+            new StockFaultSimulationRequest(donut.DonutId, SimulateTransientFailure: true));
+        Assert.Equal(HttpStatusCode.OK, fault.StatusCode);
+
+        var saga = await rig.PlaceOrderAsync(donut);
+        Assert.Equal(SagaState.Cancelled, saga.State);
+        var retries = await rig.OrderClient.GetFromJsonAsync<AuditEntrySnapshot[]>(
+            $"/orders/{saga.OrderId}/retries");
+        Assert.Contains(retries!, entry =>
+            entry.EventType == nameof(SagaRetryScheduledEvent) &&
+            entry.Details.Contains("Inventory retry", StringComparison.Ordinal));
+    }
+
     [Theory]
     [InlineData("transient", SagaState.Cancelled, 100, 0)]
-    [InlineData("permanent", SagaState.NeedsAttention, 99, 1)]
+    [InlineData("permanent", SagaState.Cancelled, 100, 0)]
     [InlineData("unknown", SagaState.NeedsAttention, 99, 1)]
     public async Task Order_payment_simulation_runs_through_the_saga(
         string simulation, SagaState expectedState, int available, int reserved)
@@ -384,8 +409,9 @@ public sealed class OrderSagaEndToEndTests
         Assert.Equal(1, rig.PaymentProcessAttempts);
         Assert.Equal(0, rig.InventoryReleaseAttempts);
 
-        var payment = await rig.WaitForPaymentAsync(record => record.CancelRequested);
+        var payment = Assert.Single(await rig.GetPaymentsAsync());
         Assert.Equal(PaymentStatus.PendingReconciliation, payment.Status);
+        Assert.False(payment.CancelRequested);
 
         var currentStock = await rig.GetDonutAsync();
         Assert.Equal(99, currentStock.AvailableQuantity);
@@ -393,7 +419,7 @@ public sealed class OrderSagaEndToEndTests
     }
 
     [Fact]
-    public async Task Permanent_payment_failure_escalates_to_needs_attention()
+    public async Task Permanent_payment_decline_releases_inventory_without_retry()
     {
         using var rig = new SagaTestRig(PaymentSimulation.PermanentFailure);
         rig.AssertDatabaseIsolation();
@@ -401,19 +427,92 @@ public sealed class OrderSagaEndToEndTests
 
         var saga = await rig.PlaceOrderAsync(donut);
 
-        Assert.Equal(SagaState.NeedsAttention, saga.State);
+        Assert.Equal(SagaState.Cancelled, saga.State);
         Assert.Contains(saga.AuditTrail, entry =>
             entry.EventType == nameof(PaymentFailedEvent) &&
-            entry.StateAfter == SagaState.NeedsAttention);
+            entry.StateAfter == SagaState.InventoryReleased);
         Assert.Equal(1, rig.PaymentProcessAttempts);
-        Assert.Equal(0, rig.InventoryReleaseAttempts);
+        Assert.Equal(1, rig.InventoryReleaseAttempts);
 
         var payment = Assert.Single(await rig.GetPaymentsAsync());
         Assert.Equal(PaymentStatus.Failed, payment.Status);
         Assert.Equal(ErrorKind.PermanentBusinessError, payment.ErrorKind);
+        var stock = await rig.GetDonutAsync();
+        Assert.Equal(100, stock.AvailableQuantity);
+        Assert.Equal(0, stock.ReservedQuantity);
+    }
+
+    [Fact]
+    public async Task Release_requires_the_sagas_reservation_and_replay_does_not_release_another_order()
+    {
+        using var rig = new SagaTestRig(PaymentSimulation.None, enablePaymentSimulation: true);
+        var donut = await rig.GetDonutAsync();
+        var successful = await rig.PlaceOrderAsync(donut);
+        Assert.Equal(SagaState.Completed, successful.State);
+        var declined = await rig.SubmitOrderAsync(donut, "permanent");
+        await rig.WaitForOrderAsync(declined.OrderId, SagaState.Cancelled);
+
+        var now = DateTimeOffset.UtcNow;
+        var items = new[] { new OrderItemDto(donut.DonutId, donut.Name, 1, donut.Price) };
+        var otherSaga = Guid.NewGuid();
+        var invalid = new MessageEnvelope<ReleaseInventoryPayload>(
+            Guid.NewGuid(), otherSaga, now, now.AddMinutes(1), $"release-inv:{otherSaga}", 0,
+            new ReleaseInventoryPayload(Guid.NewGuid(), items, "No reservation"));
+        using var invalidResponse = await rig.InventoryClient.PostAsJsonAsync("/inventory/commands/release", invalid);
+        var invalidResult = await invalidResponse.Content.ReadFromJsonAsync<InventoryReleasedEvent>();
+        Assert.False(invalidResult!.Succeeded);
+
+        var replay = new MessageEnvelope<ReleaseInventoryPayload>(
+            Guid.NewGuid(), declined.SagaId, now, now.AddMinutes(1), $"release-inv:{declined.SagaId}", 0,
+            new ReleaseInventoryPayload(declined.OrderId, items, "Replay"));
+        using var replayResponse = await rig.InventoryClient.PostAsJsonAsync("/inventory/commands/release", replay);
+        var replayResult = await replayResponse.Content.ReadFromJsonAsync<InventoryReleasedEvent>();
+        Assert.True(replayResult!.Succeeded);
+        var stock = await rig.GetDonutAsync();
+        Assert.Equal(99, stock.AvailableQuantity);
+        Assert.Equal(1, stock.ReservedQuantity);
+    }
+
+    [Fact]
+    public async Task Attention_records_late_results_without_resuming_saga()
+    {
+        using var rig = new SagaTestRig(PaymentSimulation.UnknownOutcome);
+        var saga = await rig.PlaceOrderAsync(await rig.GetDonutAsync());
+        var engine = rig.OrderServices.GetRequiredService<OrderSagaEngine>();
+        var now = DateTimeOffset.UtcNow;
+
+        engine.HandlePaymentCompleted(new PaymentCompletedEvent(saga.OrderId, saga.SagaId, "late", now));
+        engine.HandlePaymentFailed(new PaymentFailedEvent(saga.OrderId, saga.SagaId, "late",
+            ErrorKind.Transient, false, now));
+        engine.HandlePaymentCancelled(new PaymentCancelledEvent(saga.OrderId, saga.SagaId, true, true, "late", now));
+        engine.HandleInventoryReleased(new InventoryReleasedEvent(saga.OrderId, saga.SagaId, true, "late", now));
+        Assert.Equal(0, engine.RunWatchdogSweep());
+        var current = await rig.OrderClient.GetFromJsonAsync<OrderSagaSnapshot>($"/orders/{saga.OrderId}");
+        Assert.Equal(SagaState.NeedsAttention, current!.State);
+        Assert.Contains(current.AuditTrail, entry => entry.EventType == nameof(PaymentCompletedEvent));
+        Assert.Contains(current.AuditTrail, entry => entry.EventType == nameof(PaymentCancelledEvent));
+        Assert.Contains(current.AuditTrail, entry => entry.EventType == nameof(InventoryReleasedEvent));
+        Assert.Equal(0, rig.InventoryReleaseAttempts);
+    }
+
+    [Fact]
+    public async Task Late_payment_success_during_compensation_requires_review()
+    {
+        using var rig = new SagaTestRig(PaymentSimulation.None, dropInitialInventoryReserve: true);
+        var accepted = await rig.SubmitOrderAsync(await rig.GetDonutAsync());
+        var store = rig.OrderServices.GetRequiredService<OrderSagaStore>();
+        Assert.True(store.TryGetByOrderId(accepted.OrderId, out var saga));
+        saga!.State = SagaState.InventoryReleased;
+        store.Save(saga);
+
+        rig.OrderServices.GetRequiredService<OrderSagaEngine>().HandlePaymentCompleted(
+            new PaymentCompletedEvent(saga.OrderId, saga.SagaId, "late-success", DateTimeOffset.UtcNow));
+
+        Assert.Equal(SagaState.NeedsAttention, saga.State);
         var incidents = await rig.OrderClient.GetFromJsonAsync<OperatorIncidentResponse[]>(
             "/orders/operations/incidents");
-        Assert.Null(Assert.Single(incidents!).EmailStatus);
+        Assert.Contains(incidents!, incident =>
+            incident.OrderId == saga.OrderId && incident.IncidentType == nameof(PaymentCompletedEvent));
     }
 
     [Theory]
@@ -424,7 +523,7 @@ public sealed class OrderSagaEndToEndTests
         int failures, string expectedStatus, int expectedAttempts)
     {
         var sender = new TestIncidentEmailSender(failures);
-        using var rig = new SagaTestRig(PaymentSimulation.PermanentFailure, emailSender: sender);
+        using var rig = new SagaTestRig(PaymentSimulation.UnknownOutcome, emailSender: sender);
         var saga = await rig.PlaceOrderAsync(await rig.GetDonutAsync());
         Assert.Equal(SagaState.NeedsAttention, saga.State);
 
@@ -472,6 +571,21 @@ public sealed class OrderSagaEndToEndTests
         rig.OrderServices.GetRequiredService<OrderSagaEngine>().HandlePaymentFailed(
             new PaymentFailedEvent(saga.OrderId, saga.SagaId, "Conflicting event",
                 ErrorKind.Transient, false, DateTimeOffset.UtcNow));
+
+        await using (var database = await rig.OrderServices
+            .GetRequiredService<IDbContextFactory<OrderDbContext>>().CreateDbContextAsync())
+        {
+            Assert.Equal(SagaState.Inconsistent,
+                (await database.Orders.SingleAsync(order => order.OrderId == saga.OrderId)).State);
+            Assert.Contains(await database.OperatorIncidents.ToListAsync(),
+                incident => incident.OrderId == saga.OrderId && incident.IncidentType == "InconsistentState");
+            var message = await database.Set<OutboxMessageEntity>()
+                .SingleAsync(entry => entry.RoutingKey == SagaRoutingKeys.SagaInconsistent);
+            var inconsistent = JsonSerializer.Deserialize<SagaInconsistentEvent>(
+                message.Body, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+            Assert.Equal(SagaState.Completed, inconsistent!.CurrentTerminalState);
+            Assert.Equal(nameof(PaymentFailedEvent), inconsistent.ConflictingEventType);
+        }
 
         var deadline = DateTimeOffset.UtcNow.AddSeconds(10);
         while (sender.Attempts == 0 && DateTimeOffset.UtcNow < deadline)
@@ -545,7 +659,16 @@ public sealed class OrderSagaEndToEndTests
         using var rig = new SagaTestRig(PaymentSimulation.UnknownOutcome);
         var donut = await rig.GetDonutAsync();
         var saga = await rig.PlaceOrderAsync(donut);
-        var payment = await rig.WaitForPaymentAsync(record => record.CancelRequested);
+        var payment = Assert.Single(await rig.GetPaymentsAsync());
+        var now = DateTimeOffset.UtcNow;
+        using var cancelResponse = await rig.PaymentClient.PostAsJsonAsync(
+            "/payments/commands/cancel",
+            new MessageEnvelope<CancelPaymentPayload>(
+                Guid.NewGuid(), saga.SagaId, now, now.AddMinutes(1),
+                $"cancel-pay:{saga.SagaId}", 0,
+                new CancelPaymentPayload(saga.OrderId, payment.IdempotencyKey, "Operator requested cancellation")));
+        Assert.Equal(HttpStatusCode.OK, cancelResponse.StatusCode);
+        payment = await rig.WaitForPaymentAsync(record => record.CancelRequested);
 
         Assert.Equal(SagaState.NeedsAttention, saga.State);
         var incidents = await rig.OrderClient.GetFromJsonAsync<OperatorIncidentResponse[]>(
@@ -573,7 +696,7 @@ public sealed class OrderSagaEndToEndTests
     }
 
     [Fact]
-    public async Task Confirmed_payment_cancellation_releases_inventory_and_cancels_order()
+    public async Task Confirmed_payment_cancellation_requires_operator_to_resume_compensation()
     {
         using var rig = new SagaTestRig(PaymentSimulation.UnknownOutcome);
         var donut = await rig.GetDonutAsync();
@@ -588,6 +711,30 @@ public sealed class OrderSagaEndToEndTests
                 "Provider inquiry confirmed cancellation."));
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
 
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        OrderSagaSnapshot? observed = null;
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            observed = await rig.OrderClient.GetFromJsonAsync<OrderSagaSnapshot>($"/orders/{saga.OrderId}");
+            if (observed!.AuditTrail.Any(entry => entry.EventType == nameof(PaymentCancelledEvent)))
+                break;
+            await Task.Delay(25);
+        }
+        Assert.Equal(SagaState.NeedsAttention, observed!.State);
+        Assert.Contains(observed.AuditTrail, entry => entry.EventType == nameof(PaymentCancelledEvent));
+        Assert.Equal(0, rig.InventoryReleaseAttempts);
+
+        using var unsafeResolution = await rig.OrderClient.PostAsJsonAsync(
+            $"/orders/{saga.OrderId}/resolve-attention",
+            new ResolveAttentionRequest(SagaState.Cancelled, "Not yet verified"));
+        Assert.Equal(HttpStatusCode.BadRequest, unsafeResolution.StatusCode);
+
+        using var resume = await rig.OrderClient.PostAsJsonAsync(
+            $"/orders/{saga.OrderId}/resolve-attention",
+            new ResolveAttentionRequest(
+                SagaState.InventoryReleased, "PSP cancellation and stock reservation verified",
+                PaymentNotChargedConfirmed: true, InventoryReservationConfirmed: true));
+        Assert.Equal(HttpStatusCode.OK, resume.StatusCode);
         var cancelled = await rig.WaitForOrderAsync(saga.OrderId, SagaState.Cancelled);
         Assert.Contains(cancelled.AuditTrail, entry =>
             entry.EventType == nameof(PaymentCancelledEvent));
@@ -597,7 +744,7 @@ public sealed class OrderSagaEndToEndTests
     }
 
     [Fact]
-    public async Task Unknown_payment_outcome_is_cancelled_automatically_when_provider_confirms_success()
+    public async Task Provider_reconciliation_does_not_resume_a_saga_needing_attention()
     {
         var provider = new SuccessfulInquiryPaymentProvider();
         using var rig = new SagaTestRig(
@@ -606,21 +753,49 @@ public sealed class OrderSagaEndToEndTests
         var donut = await rig.GetDonutAsync();
 
         var acceptedSaga = await rig.PlaceOrderAsync(donut);
-        var saga = await rig.WaitForOrderAsync(acceptedSaga.OrderId, SagaState.Cancelled);
+        await rig.PaymentServices.GetRequiredService<PaymentEngine>()
+            .ReconcilePendingAsync(CancellationToken.None);
+        var payment = await rig.WaitForPaymentAsync(record => record.Status == PaymentStatus.Succeeded);
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        OrderSagaSnapshot? saga = null;
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            saga = await rig.OrderClient.GetFromJsonAsync<OrderSagaSnapshot>($"/orders/{acceptedSaga.OrderId}");
+            if (saga!.AuditTrail.Any(entry => entry.EventType == nameof(PaymentCompletedEvent))) break;
+            await Task.Delay(25);
+        }
 
-        Assert.Equal(SagaState.Cancelled, saga.State);
+        Assert.Equal(SagaState.NeedsAttention, saga!.State);
         Assert.Equal(1, provider.InquiryAttempts);
-        Assert.Equal(1, provider.CancellationAttempts);
+        Assert.Equal(0, provider.CancellationAttempts);
         Assert.Contains(saga.AuditTrail, entry =>
-            entry.EventType == nameof(PaymentCancelledEvent));
-        var payment = await rig.WaitForPaymentAsync(record =>
-            record.Status == PaymentStatus.Cancelled);
-        Assert.Equal(PaymentStatus.Cancelled, payment.Status);
-        Assert.True(payment.CancelRequested);
+            entry.EventType == nameof(PaymentCompletedEvent));
+        Assert.False(payment.CancelRequested);
 
         var currentStock = await rig.GetDonutAsync();
-        Assert.Equal(100, currentStock.AvailableQuantity);
-        Assert.Equal(0, currentStock.ReservedQuantity);
+        Assert.Equal(99, currentStock.AvailableQuantity);
+        Assert.Equal(1, currentStock.ReservedQuantity);
+    }
+
+    [Fact]
+    public async Task Pending_provider_inquiry_does_not_emit_a_confirmed_payment_failure()
+    {
+        using var rig = new SagaTestRig(
+            PaymentSimulation.UnknownOutcome, paymentProvider: new PendingInquiryPaymentProvider());
+        var saga = await rig.PlaceOrderAsync(await rig.GetDonutAsync());
+        await using var database = await rig.PaymentServices
+            .GetRequiredService<IDbContextFactory<PaymentDbContext>>().CreateDbContextAsync();
+        var initialFailures = await database.Set<OutboxMessageEntity>()
+            .CountAsync(entry => entry.RoutingKey == SagaRoutingKeys.PaymentFailed);
+
+        await rig.PaymentServices.GetRequiredService<PaymentEngine>()
+            .ReconcilePendingAsync(CancellationToken.None);
+
+        Assert.Equal(PaymentStatus.PendingReconciliation, Assert.Single(await rig.GetPaymentsAsync()).Status);
+        Assert.Equal(initialFailures, await database.Set<OutboxMessageEntity>()
+            .CountAsync(entry => entry.RoutingKey == SagaRoutingKeys.PaymentFailed));
+        var order = await rig.OrderClient.GetFromJsonAsync<OrderSagaSnapshot>($"/orders/{saga.OrderId}");
+        Assert.Equal(SagaState.NeedsAttention, order!.State);
     }
 
     [Fact]
@@ -859,6 +1034,66 @@ public sealed class OrderSagaEndToEndTests
     }
 
     [Fact]
+    public async Task Late_inventory_failure_does_not_clear_attention_or_create_false_inconsistency()
+    {
+        using var rig = new SagaTestRig(PaymentSimulation.None, dropInitialInventoryReserve: true);
+        var accepted = await rig.SubmitOrderAsync(await rig.GetDonutAsync());
+        var store = rig.OrderServices.GetRequiredService<OrderSagaStore>();
+        Assert.True(store.TryGetByOrderId(accepted.OrderId, out var saga));
+        var now = DateTimeOffset.UtcNow;
+        var otherSaga = Guid.NewGuid();
+        Guid ownMessageId;
+        Guid otherMessageId;
+        await using (var pendingDb = await rig.OrderServices
+            .GetRequiredService<IDbContextFactory<OrderDbContext>>().CreateDbContextAsync())
+        {
+            var own = OutboxMessage.Create(SagaRoutingKeys.InventoryReserve,
+                new MessageEnvelope<ReserveInventoryPayload>(
+                    Guid.NewGuid(), saga!.SagaId, now, now.AddHours(1), $"reserve-inv:{saga.SagaId}", 0,
+                    new ReserveInventoryPayload(saga.OrderId, saga.Items)), now, now.AddHours(1));
+            var other = OutboxMessage.Create(SagaRoutingKeys.InventoryReserve,
+                new MessageEnvelope<ReserveInventoryPayload>(
+                    Guid.NewGuid(), otherSaga, now, now.AddHours(1), $"reserve-inv:{otherSaga}", 0,
+                    new ReserveInventoryPayload(Guid.NewGuid(), saga.Items)), now, now.AddHours(1));
+            ownMessageId = own.Id;
+            otherMessageId = other.Id;
+            pendingDb.Set<OutboxMessageEntity>().AddRange(own, other);
+            await pendingDb.SaveChangesAsync();
+        }
+        saga!.StepTimeoutAt = DateTimeOffset.UtcNow.AddSeconds(-1);
+        var engine = rig.OrderServices.GetRequiredService<OrderSagaEngine>();
+        Assert.Equal(1, engine.RunWatchdogSweep());
+        Assert.Equal(SagaState.NeedsAttention, saga.State);
+        await using (var checkDb = await rig.OrderServices
+            .GetRequiredService<IDbContextFactory<OrderDbContext>>().CreateDbContextAsync())
+        {
+            Assert.False(await checkDb.Set<OutboxMessageEntity>().AnyAsync(message => message.Id == ownMessageId));
+            Assert.True(await checkDb.Set<OutboxMessageEntity>().AnyAsync(message => message.Id == otherMessageId));
+        }
+        var retries = await rig.OrderClient.GetFromJsonAsync<AuditEntrySnapshot[]>(
+            $"/orders/{saga.OrderId}/retries");
+        Assert.Contains(retries!, entry => entry.EventType == "WatchdogRetriesExhausted");
+
+        var lateFailure = new InventoryReservationFailedEvent(
+            saga.OrderId, saga.SagaId, "Command expired", ErrorKind.Transient, DateTimeOffset.UtcNow);
+        engine.HandleInventoryReservationFailed(lateFailure);
+        Assert.Equal(SagaState.NeedsAttention, saga.State);
+
+        Assert.True(engine.TryResolveAttention(
+            saga.OrderId, new ResolveAttentionRequest(SagaState.Cancelled, "Reviewed",
+                PaymentNotChargedConfirmed: true, NoInventoryReservationConfirmed: true), out _));
+        engine.HandleInventoryReservationFailed(lateFailure);
+        Assert.Equal(SagaState.Cancelled, saga.State);
+
+        await using var database = await rig.OrderServices
+            .GetRequiredService<IDbContextFactory<OrderDbContext>>().CreateDbContextAsync();
+        Assert.Equal(SagaState.Cancelled,
+            (await database.Orders.SingleAsync(order => order.OrderId == saga.OrderId)).State);
+        Assert.DoesNotContain(await database.OperatorIncidents.ToListAsync(),
+            incident => incident.IncidentType == "InconsistentState");
+    }
+
+    [Fact]
     public async Task Failed_inventory_compensation_escalates_and_keeps_stock_reserved()
     {
         using var rig = new SagaTestRig(
@@ -933,6 +1168,7 @@ internal sealed class SagaTestRig : IDisposable
     public HttpClient PaymentClient => _paymentClient;
     public HttpClient OrderClient => _orderClient;
     public IServiceProvider OrderServices => _orderFactory.Services;
+    public IServiceProvider PaymentServices => _paymentFactory.Services;
 
     public SagaTestRig(
         PaymentSimulation paymentSimulation,
@@ -1319,6 +1555,24 @@ internal sealed class SuccessfulInquiryPaymentProvider : IPaymentProvider
             null,
             null));
     }
+}
+
+internal sealed class PendingInquiryPaymentProvider : IPaymentProvider
+{
+    public Task<PaymentProviderResult> ProcessAsync(
+        decimal amount, string currency, string idempotencyKey, CancellationToken cancellationToken) =>
+        throw new NotSupportedException();
+
+    public Task<PaymentProviderResult?> GetStatusAsync(
+        string? externalTransactionId, string idempotencyKey, decimal amount,
+        string currency, CancellationToken cancellationToken) =>
+        Task.FromResult<PaymentProviderResult?>(new PaymentProviderResult(
+            externalTransactionId, PaymentStatus.PendingReconciliation, ErrorKind.Transient,
+            "Provider is still processing.", IsUnknownOutcome: true));
+
+    public Task<PaymentProviderResult> CancelAsync(
+        string externalTransactionId, string idempotencyKey, CancellationToken cancellationToken) =>
+        throw new NotSupportedException();
 }
 
 internal sealed class SequenceHttpMessageHandler(params HttpResponseMessage[] responses)

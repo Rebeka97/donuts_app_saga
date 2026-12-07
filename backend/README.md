@@ -56,6 +56,11 @@ and inbox deduplication. Start RabbitMQ before the three saga services. Each
 service has its own `Saga` and `RabbitMq` configuration in `appsettings.json`;
 retry count, exponential backoff limits, maximum saga lifetime, command TTL,
 watchdog interval, and payment reconciliation interval are configurable there.
+Start Docker Desktop first. If RabbitMQ is unavailable, an accepted order
+remains pending and can eventually enter `NeedsAttention` after watchdog
+timeouts; it has not necessarily reached payment. Starting RabbitMQ later may
+deliver already queued messages for earlier orders. Review their audit trails
+and incidents before deciding how to resolve them; do not assume they succeeded.
 
 PaymentService defaults to a deterministic local fake provider. To exercise
 Stripe test mode, set the following PowerShell environment variables before
@@ -71,11 +76,12 @@ Only a Stripe **test-mode** secret should be used, supplied through the
 environment rather than committed to source control. The provider creates and
 confirms PaymentIntents with an idempotency key, supports status inquiry and
 best-effort cancellation, and uses HTTP retry/circuit-breaker resilience.
-When an outcome is unknown, OrderService requests payment cancellation as a
-best-effort Saga compensation. PaymentService persists that request, then the
-reconciliation worker checks the provider and cancels an unsettled payment or
-refunds a confirmed successful one before releasing inventory. If cancellation
-cannot be confirmed, the Saga remains in `NeedsAttention` for an operator.
+When an outcome is unknown, the Saga enters `NeedsAttention`. PaymentService
+can continue provider-status inquiry independently, but the Saga records late
+events without advancing. An operator can request best-effort cancellation
+through PaymentService and must verify the payment and reservation before
+resuming inventory compensation. If cancellation cannot be confirmed, the Saga
+remains in `NeedsAttention`.
 This sample does not move real funds or represent a production-ready payment
 integration.
 
@@ -91,31 +97,46 @@ Useful operations endpoints:
 
 Order history refreshes periodically while the Flutter screen is open and
 provides filters for `NeedsAttention` and `Inconsistent` sagas.
+The audit trail includes watchdog, inventory, and payment retry scheduling;
+the protected retries endpoint returns these entries. Retry events may arrive
+after a later state change because delivery is asynchronous.
+RabbitMQ messages returned as unroutable remain in the outbox for retry.
+External consumers of the `saga.needs-attention` and `saga.inconsistent`
+events must bind durable queues for those routing keys.
 
 ## Simulating a payment failure
 
-This is an opt-in local demo feature. Use the fake payment provider, and set
-the following in the OrderService terminal before starting or restarting it:
+This is an opt-in local demo feature. Use the fake payment provider. Stop the
+running OrderService, then set the variable and restart it in the same
+PowerShell terminal from the repository root:
 
 ```powershell
 $env:Demo__EnablePaymentSimulation = "true"
-dotnet run --project backend/src/order_service/OrderService.csproj -- --urls http://localhost:5101
+dotnet run --no-launch-profile --project .\backend\src\order_service\OrderService.csproj -- --urls http://localhost:5101
 ```
 
 In the cart, select **Simulate payment failure**, choose a scenario, then
 press **Place Order**. The order is actually created and affects local stock.
 Open **Order history**, expand the order, and inspect its status, failure reason,
 and Saga audit trail. The accepted response is not a payment confirmation.
+If the setting is missing, the server rejects the request before creating an
+order, so nothing appears in Order history and the cart remains unchanged.
 
 - Temporary failure retries, then cancels the order and releases stock.
-- Permanent failure enters `NeedsAttention` and keeps stock reserved.
-- Unknown outcome enters `NeedsAttention`; payment cancellation and
-  reconciliation are attempted before stock can be released.
+- Confirmed permanent payment decline releases stock and cancels the order.
+- Unknown outcome enters `NeedsAttention` and keeps stock reserved until an
+  operator verifies the payment and resumes compensation.
 
 Select **No simulation** for normal orders. Scenarios apply only to the
 selected order and survive service restarts and watchdog recovery. With the
 setting absent or false, the API rejects simulation requests. Do not enable
 this public demo capability in production or with a real payment provider.
+
+The watchdog stops scheduling Saga retries in `NeedsAttention`; unpublished
+OrderService commands are cancelled on escalation, and late events are recorded
+without advancing the Saga. Commands already being published, brokered, or
+scheduled by other services can still be in flight; their results require
+review. Provider-status inquiry and alert delivery continue independently.
 
 ## Operator access and alerts
 
@@ -179,6 +200,69 @@ For example, authenticate PowerShell requests like this:
 $headers = @{ Authorization = "Bearer $env:Operations__ApiToken" }
 Invoke-RestMethod http://localhost:5101/orders/operations/attention -Headers $headers
 ```
+
+### Resuming inventory compensation
+
+After checking the payment provider and inventory reservation, an operator can
+resume compensation for an order in `NeedsAttention` or `Inconsistent`. Do not
+confirm `paymentNotChargedConfirmed` until the payment is known to have failed
+or cancellation/refund is confirmed. A pending or unknown PSP response is not
+confirmation. `InventoryReleased` (value `4`) starts the release command; it
+does not claim the release has already succeeded. The order becomes `Cancelled`
+only after InventoryService reports success. A failed release returns the Saga
+to `NeedsAttention`. An explicit operator resume resets the retry counter and
+starts a new configured processing window; automatic retries never extend it.
+
+```powershell
+$orderId = "replace-with-order-id"
+$body = @{
+    targetState = 4
+    operatorNote = "Verified payment cancellation and inventory reservation"
+    paymentNotChargedConfirmed = $true
+    inventoryReservationConfirmed = $true
+} | ConvertTo-Json
+Invoke-RestMethod -Method Post "http://localhost:5101/orders/$orderId/resolve-attention" `
+    -Headers $headers -ContentType "application/json" -Body $body
+```
+
+The Inventory service verifies that the Saga has a recorded reservation and
+uses the original release idempotency key. A repeat release republishes its
+previous outcome without releasing stock twice. To close an order directly as
+`Cancelled` (value `5`), the operator must instead confirm both
+`paymentNotChargedConfirmed` and `noInventoryReservationConfirmed`; checking
+only the Saga state is not sufficient because an earlier command may still be
+in flight. `Completed` and `Inconsistent` remain operator decisions requiring
+an explanatory note.
+
+Best-effort cancellation is available through the protected
+`POST /payments/commands/cancel` endpoint. For an order with a non-null
+`paymentIdempotencyKey`, an operator may request it as follows:
+
+```powershell
+$order = Invoke-RestMethod "http://localhost:5101/orders/$orderId"
+$now = [DateTimeOffset]::UtcNow
+$cancel = @{
+    messageId = [guid]::NewGuid().ToString()
+    sagaId = $order.sagaId
+    createdAt = $now.ToString("o")
+    expiresAt = $now.AddMinutes(1).ToString("o")
+    idempotencyKey = "cancel-pay:$($order.sagaId)"
+    retryCount = 0
+    payload = @{
+        orderId = $order.orderId
+        paymentIdempotencyKey = $order.paymentIdempotencyKey
+        reason = "Operator-requested best-effort cancellation"
+        isBestEffort = $true
+    }
+} | ConvertTo-Json
+Invoke-RestMethod -Method Post http://localhost:5103/payments/commands/cancel `
+    -Headers $headers -ContentType "application/json" -Body $cancel
+```
+
+Check the returned outcome and `GET /payments/{idempotencyKey}`; requesting
+cancellation does not prove that the provider has cancelled or refunded the
+payment. PaymentService may continue reconciling an operator-requested
+cancellation, while the Saga remains paused.
 
 Run the end-to-end scenarios from the repository root:
 

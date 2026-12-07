@@ -219,6 +219,11 @@ public sealed class RabbitMqEventTransport : IEventTransport
         using var channel = connection.CreateModel();
         channel.ExchangeDeclare(_options.Exchange, ExchangeType.Topic, durable: true);
         channel.ConfirmSelect();
+        string? returnedMessage = null;
+        channel.BasicReturn += (_, returned) =>
+            Volatile.Write(
+                ref returnedMessage,
+                $"RabbitMQ returned {returned.RoutingKey}: {returned.ReplyCode} {returned.ReplyText}");
 
         var properties = channel.CreateBasicProperties();
         properties.Persistent = true;
@@ -233,6 +238,8 @@ public sealed class RabbitMqEventTransport : IEventTransport
             basicProperties: properties,
             body: Encoding.UTF8.GetBytes(message.Body));
         channel.WaitForConfirmsOrDie(TimeSpan.FromSeconds(5));
+        if (Volatile.Read(ref returnedMessage) is { } error)
+            throw new InvalidOperationException(error);
         return Task.CompletedTask;
     }
 
@@ -447,13 +454,25 @@ public sealed class OutboxDispatcher<TContext> : BackgroundService
         {
             try
             {
+                if (!await database.Set<OutboxMessageEntity>().AnyAsync(
+                        entry => entry.Id == message.Id && entry.PublishedAt == null,
+                        cancellationToken))
+                    continue;
+
                 await _transport.PublishAsync(
                     new BusMessage(message.Id, message.RoutingKey, message.Body),
                     cancellationToken);
 
                 await using var update = await _dbContextFactory.CreateDbContextAsync(cancellationToken);
                 var stored = await update.Set<OutboxMessageEntity>()
-                    .SingleAsync(entry => entry.Id == message.Id, cancellationToken);
+                    .SingleOrDefaultAsync(entry => entry.Id == message.Id, cancellationToken);
+                if (stored is null)
+                {
+                    _logger.LogWarning(
+                        "Outbox message {MessageId} was cancelled while publishing; it may already be in flight.",
+                        message.Id);
+                    continue;
+                }
                 stored.PublishedAt = _timeProvider.GetUtcNow();
                 stored.LastError = null;
                 await update.SaveChangesAsync(cancellationToken);
@@ -462,7 +481,15 @@ public sealed class OutboxDispatcher<TContext> : BackgroundService
             {
                 await using var update = await _dbContextFactory.CreateDbContextAsync(cancellationToken);
                 var stored = await update.Set<OutboxMessageEntity>()
-                    .SingleAsync(entry => entry.Id == message.Id, cancellationToken);
+                    .SingleOrDefaultAsync(entry => entry.Id == message.Id, cancellationToken);
+                if (stored is null)
+                {
+                    _logger.LogWarning(
+                        exception,
+                        "Outbox message {MessageId} was cancelled during a failed publish.",
+                        message.Id);
+                    continue;
+                }
                 stored.Attempts++;
                 stored.LastError = exception.Message;
                 stored.NextAttemptAt = _timeProvider.GetUtcNow().Add(

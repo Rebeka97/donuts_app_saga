@@ -67,7 +67,8 @@ public sealed class PaymentStore
         PaymentRecord record,
         string? routingKey = null,
         object? message = null,
-        DateTimeOffset? nextAttemptAt = null)
+        DateTimeOffset? nextAttemptAt = null,
+        OutboxMessageEntity? additionalMessage = null)
     {
         using var database = _dbContextFactory.CreateDbContext();
         using var transaction = database.Database.BeginTransaction();
@@ -99,6 +100,8 @@ public sealed class PaymentStore
             database.Set<OutboxMessageEntity>().Add(
                 OutboxMessage.Create(routingKey, message, record.ProcessedAt, nextAttemptAt));
         }
+        if (additionalMessage is not null)
+            database.Set<OutboxMessageEntity>().Add(additionalMessage);
 
         database.SaveChanges();
         transaction.Commit();

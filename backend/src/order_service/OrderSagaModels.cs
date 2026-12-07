@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text.Json;
 using BuildingBlocks;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -19,7 +20,7 @@ public sealed class OrderSagaRecord
     public required IReadOnlyList<OrderItemDto> Items { get; init; }
     public required DateTimeOffset CreatedAt { get; init; }
     public required DateTimeOffset StepTimeoutAt { get; set; }
-    public required DateTimeOffset SagaExpiresAt { get; init; }
+    public required DateTimeOffset SagaExpiresAt { get; set; }
 
     public SagaState State { get; set; } = SagaState.OrderCreated;
     public int RetryCount { get; set; }
@@ -56,7 +57,10 @@ public static class PaymentSimulations
 
 public sealed record ResolveAttentionRequest(
     SagaState TargetState,
-    string OperatorNote);
+    string OperatorNote,
+    bool PaymentNotChargedConfirmed = false,
+    bool InventoryReservationConfirmed = false,
+    bool NoInventoryReservationConfirmed = false);
 
 public sealed record OperatorIncidentResponse(
     Guid IncidentId,
@@ -145,6 +149,32 @@ public sealed class OrderSagaStore
             database.AuditTrail.RemoveRange(storedOrder.AuditTrail);
             storedOrder.Items.Clear();
             storedOrder.AuditTrail.Clear();
+        }
+
+        if (incident is not null && saga.State == SagaState.NeedsAttention)
+        {
+            var pendingCommands = database.Set<OutboxMessageEntity>()
+                .Where(message => message.PublishedAt == null &&
+                    (message.RoutingKey == SagaRoutingKeys.InventoryReserve ||
+                     message.RoutingKey == SagaRoutingKeys.InventoryRelease ||
+                     message.RoutingKey == SagaRoutingKeys.PaymentProcess ||
+                     message.RoutingKey == SagaRoutingKeys.PaymentCancel))
+                .AsEnumerable()
+                .Where(message =>
+                {
+                    using var body = JsonDocument.Parse(message.Body);
+                    return body.RootElement.GetProperty("sagaId").GetGuid() == saga.SagaId;
+                })
+                .ToArray();
+            if (pendingCommands.Length > 0)
+            {
+                database.Set<OutboxMessageEntity>().RemoveRange(pendingCommands);
+                saga.AuditTrail.Add(new AuditLogEntry(
+                    incident.CreatedAt,
+                    "PendingCommandsCancelled",
+                    saga.State,
+                    $"Cancelled {pendingCommands.Length} unpublished Saga command(s) on escalation."));
+            }
         }
 
         CopyToEntity(saga, storedOrder);

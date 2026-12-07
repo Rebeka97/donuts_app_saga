@@ -94,7 +94,18 @@ public sealed class PaymentEngine
                     record,
                     SagaRoutingKeys.PaymentProcess,
                     retry,
-                    now.Add(delay));
+                    now.Add(delay),
+                    OutboxMessage.Create(
+                        SagaRoutingKeys.SagaRetryScheduled,
+                        new SagaRetryScheduledEvent(
+                            envelope.Payload.OrderId,
+                            envelope.SagaId,
+                            "Payment",
+                            retry.RetryCount,
+                            _options.MaxRetries,
+                            result.FailureReason ?? "Transient payment error.",
+                            now),
+                        now));
                 return new PaymentFailedEvent(
                     envelope.Payload.OrderId,
                     envelope.SagaId,
@@ -320,7 +331,11 @@ public sealed class PaymentEngine
                     ProcessedAt = _timeProvider.GetUtcNow()
                 };
 
-                if (providerResult.Status == PaymentStatus.Succeeded)
+                if (providerResult.Status == PaymentStatus.PendingReconciliation)
+                {
+                    _store.Save(updated);
+                }
+                else if (providerResult.Status == PaymentStatus.Succeeded)
                 {
                     _store.Save(
                         updated,

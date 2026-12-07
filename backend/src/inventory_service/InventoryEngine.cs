@@ -138,7 +138,18 @@ public sealed class InventoryEngine
                         _store.PersistState(
                             SagaRoutingKeys.InventoryReserve,
                             retryCommand,
-                            now.Add(backoff));
+                            now.Add(backoff),
+                            OutboxMessage.Create(
+                                SagaRoutingKeys.SagaRetryScheduled,
+                                new SagaRetryScheduledEvent(
+                                    envelope.Payload.OrderId,
+                                    envelope.SagaId,
+                                    "Inventory",
+                                    retryCommand.RetryCount,
+                                    _options.MaxRetries,
+                                    failedEvent.Reason,
+                                    now),
+                                now));
                     }
                     else
                     {
@@ -216,40 +227,51 @@ public sealed class InventoryEngine
             return expired;
         }
 
-        // RQ-6: Idempotency check for compensation
-        if (!string.IsNullOrWhiteSpace(envelope.IdempotencyKey) &&
-            _store.ProcessedCommands.TryGetValue(envelope.IdempotencyKey, out var cached))
+        var releaseKey = $"release-inv:{envelope.SagaId}";
+        if (envelope.IdempotencyKey != releaseKey)
         {
-            return new InventoryReleasedEvent(
-                envelope.Payload.OrderId,
-                envelope.SagaId,
-                cached.Accepted,
-                $"Idempotent replay ({cached.Status}): {cached.Reason ?? "OK"}",
-                now);
+            var invalid = new InventoryReleasedEvent(
+                envelope.Payload.OrderId, envelope.SagaId, false,
+                "Inventory release requires the Saga's canonical idempotency key.", now);
+            PersistChanges(routingKey: SagaRoutingKeys.InventoryReleased, eventPayload: invalid);
+            return invalid;
         }
 
         lock (_store)
         {
-            if (!string.IsNullOrWhiteSpace(envelope.IdempotencyKey) &&
-                _store.ProcessedCommands.TryGetValue(envelope.IdempotencyKey, out cached))
+            if (_store.ProcessedCommands.TryGetValue(releaseKey, out var cached))
             {
-                return new InventoryReleasedEvent(
+                var replay = new InventoryReleasedEvent(
                     envelope.Payload.OrderId,
                     envelope.SagaId,
                     cached.Accepted,
                     $"Idempotent replay ({cached.Status}): {cached.Reason ?? "OK"}",
                     now);
+                PersistChanges(routingKey: SagaRoutingKeys.InventoryReleased, eventPayload: replay);
+                return replay;
+            }
+
+            if (!_store.ProcessedCommands.TryGetValue($"reserve-inv:{envelope.SagaId}", out var reservation) ||
+                !reservation.Accepted || reservation.Status != "Reserved" ||
+                envelope.Payload.Items.Count == 0 ||
+                envelope.Payload.Items.Any(item => item.Quantity <= 0) ||
+                envelope.Payload.Items.GroupBy(item => item.DonutId).Any(group =>
+                    !_store.Items.TryGetValue(group.Key, out var stock) ||
+                    stock.ReservedQuantity < group.Sum(item => (long)item.Quantity)))
+            {
+                var failed = new InventoryReleasedEvent(
+                    envelope.Payload.OrderId, envelope.SagaId, false,
+                    "The Saga's reservation could not be verified; inventory was not released.", now);
+                PersistChanges(routingKey: SagaRoutingKeys.InventoryReleased, eventPayload: failed);
+                return failed;
             }
 
             var previousStock = CaptureStock();
             foreach (var reqItem in envelope.Payload.Items)
             {
-                if (_store.Items.TryGetValue(reqItem.DonutId, out var stock))
-                {
-                    var toRelease = Math.Min(stock.ReservedQuantity, Math.Max(0, reqItem.Quantity));
-                    stock.ReservedQuantity -= toRelease;
-                    stock.AvailableQuantity += toRelease;
-                }
+                var stock = _store.Items[reqItem.DonutId];
+                stock.ReservedQuantity -= reqItem.Quantity;
+                stock.AvailableQuantity += reqItem.Quantity;
             }
 
             var ok = new StockMutationResult(true, "Released", envelope.Payload.Reason);
