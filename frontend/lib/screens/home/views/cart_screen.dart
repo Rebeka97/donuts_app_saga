@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:donuts_app/components/donut/donut_picture.dart';
@@ -13,6 +14,16 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:http/http.dart' as http;
+
+enum _OrderResult {
+  rejected,
+  unknownSubmission,
+  pending,
+  confirmed,
+  cancelled,
+  attention,
+  inconsistent,
+}
 
 class CartScreen extends StatefulWidget {
   final Future<void> Function(CartState state)? onCheckout;
@@ -32,6 +43,7 @@ class CartScreen extends StatefulWidget {
 
 class _CartScreenState extends State<CartScreen> {
   bool _isSubmitting = false;
+  bool _isWaitingForOrder = false;
   String? _paymentSimulation;
   late final http.Client _httpClient;
 
@@ -86,7 +98,7 @@ class _CartScreenState extends State<CartScreen> {
     if (state.hasStockIssues) {
       await _showOrderResult(
         context,
-        succeeded: false,
+        result: _OrderResult.rejected,
         message: 'One or more quantities exceed the available stock.',
       );
       return;
@@ -95,14 +107,18 @@ class _CartScreenState extends State<CartScreen> {
     setState(() => _isSubmitting = true);
 
     final cartCubit = context.read<CartCubit>();
+    var accepted = false;
 
     try {
-      var successMessage = widget.onCheckout == null
-          ? 'Your order is being processed. Payment has not been confirmed. '
-                'Follow its status in Order History.'
-          : 'Your order has been placed successfully.';
       if (widget.onCheckout != null) {
         await widget.onCheckout!(state);
+        if (!context.mounted) return;
+        cartCubit.clear();
+        await _showOrderResult(
+          context,
+          result: _OrderResult.confirmed,
+          message: 'Your order has been placed successfully.',
+        );
       } else {
         final payload = {
           'totalAmount': state.totalPrice,
@@ -153,33 +169,65 @@ class _CartScreenState extends State<CartScreen> {
               debugPrint('Could not parse order error response: $error');
             }
           }
-          await _showOrderResult(context, succeeded: false, message: message);
+          await _showOrderResult(
+            context,
+            result: _OrderResult.rejected,
+            message: message,
+          );
           return;
         }
 
+        accepted = true;
+        String? orderId;
         try {
           final decoded = jsonDecode(response.body);
-          if (decoded is Map<String, dynamic>) {
-            final orderId = decoded['orderId'];
-            if (orderId != null) {
-              successMessage =
-                  'Your order (#$orderId) is being processed. Payment has not been confirmed. Follow its status in Order History.';
-            }
+          if (decoded is Map<String, dynamic> &&
+              decoded['orderId'] is String &&
+              (decoded['orderId'] as String).isNotEmpty) {
+            orderId = decoded['orderId'] as String;
+          } else {
+            debugPrint('Accepted order response did not contain an order ID.');
           }
         } on FormatException catch (error) {
           debugPrint('Could not parse order response: $error');
         }
-      }
 
-      if (!context.mounted) return;
-      cartCubit.clear();
-      await _showOrderResult(context, succeeded: true, message: successMessage);
+        setState(() => _isWaitingForOrder = true);
+        cartCubit.clear();
+        final outcome = orderId == null
+            ? (
+                result: _OrderResult.pending,
+                message:
+                    'The order was accepted, but its ID was unavailable. '
+                    'Check Order History before placing another order.',
+              )
+            : await _waitForOrder(orderId);
+        if (!context.mounted) return;
+        setState(() => _isWaitingForOrder = false);
+        await _showOrderResult(
+          context,
+          result: outcome.result,
+          message: outcome.message,
+        );
+      }
     } catch (e) {
       if (!context.mounted) return;
+      debugPrint('Order submission or status check failed: $e');
+      if (accepted) setState(() => _isWaitingForOrder = false);
       await _showOrderResult(
         context,
-        succeeded: false,
-        message: 'We could not place your order. $e',
+        result: accepted
+            ? _OrderResult.pending
+            : widget.onCheckout == null
+            ? _OrderResult.unknownSubmission
+            : _OrderResult.rejected,
+        message: accepted
+            ? 'The order was accepted, but its status could not be checked. '
+                  'Follow it in Order History.'
+            : widget.onCheckout != null
+            ? 'We could not place your order. $e'
+            : 'We could not confirm whether your order was received. '
+                  'Check Order History before trying again. $e',
       );
     } finally {
       if (mounted) {
@@ -188,12 +236,110 @@ class _CartScreenState extends State<CartScreen> {
     }
   }
 
+  Future<({_OrderResult result, String message})> _waitForOrder(
+    String orderId,
+  ) async {
+    final pendingMessage =
+        'Your order (#$orderId) is still being processed. '
+        'Payment has not been confirmed. Follow its status in Order History.';
+    var tracking = true;
+
+    Future<({_OrderResult result, String message})> poll() async {
+      final baseUrl = widget.orderServiceBaseUrl.replaceAll(RegExp(r'/+$'), '');
+      final uri = Uri.parse('$baseUrl/orders/${Uri.encodeComponent(orderId)}');
+      while (tracking && mounted) {
+        final response = await _httpClient.get(uri);
+        if (!tracking || !mounted) break;
+        if (response.statusCode != 200) {
+          debugPrint(
+            'Order status request failed: HTTP ${response.statusCode}.',
+          );
+          return (
+            result: _OrderResult.pending,
+            message:
+                'Could not check the status of order #$orderId '
+                '(HTTP ${response.statusCode}). Follow it in Order History.',
+          );
+        }
+
+        final body = jsonDecode(response.body);
+        if (body is! Map<String, dynamic> ||
+            (body['state'] is! int && body['state'] is! String)) {
+          throw const FormatException('Order status response is invalid.');
+        }
+        final status = body['state'];
+        final reason = body['failureReason'];
+        final failureDetail = reason is String && reason.isNotEmpty
+            ? '\n\n$reason'
+            : '';
+        switch (status) {
+          case 3 || 'Completed':
+            return (
+              result: _OrderResult.confirmed,
+              message: 'Your order (#$orderId) and payment were successful.',
+            );
+          case 5 || 'Cancelled':
+            return (
+              result: _OrderResult.cancelled,
+              message:
+                  'Order #$orderId was cancelled.$failureDetail '
+                  'See Order History for details.',
+            );
+          case 6 || 'NeedsAttention':
+            return (
+              result: _OrderResult.attention,
+              message:
+                  'Order #$orderId requires review and is not complete.'
+                  '$failureDetail See Order History for details.',
+            );
+          case 7 || 'Inconsistent':
+            return (
+              result: _OrderResult.inconsistent,
+              message:
+                  'Order #$orderId has a conflicting status and requires '
+                  'review. See Order History for details.',
+            );
+        }
+        await Future<void>.delayed(const Duration(seconds: 1));
+      }
+      return (result: _OrderResult.pending, message: pendingMessage);
+    }
+
+    try {
+      return await poll().timeout(const Duration(seconds: 15));
+    } on TimeoutException {
+      return (result: _OrderResult.pending, message: pendingMessage);
+    } on http.ClientException catch (error) {
+      debugPrint('Could not check order #$orderId: $error');
+      return (
+        result: _OrderResult.pending,
+        message:
+            'Could not check the status of order #$orderId. '
+            'Follow it in Order History.',
+      );
+    } on FormatException catch (error) {
+      debugPrint('Could not parse order #$orderId status: $error');
+      return (
+        result: _OrderResult.pending,
+        message:
+            'Could not read the status of order #$orderId. '
+            'Follow it in Order History.',
+      );
+    } finally {
+      tracking = false;
+    }
+  }
+
   Future<void> _showOrderResult(
     BuildContext context, {
-    required bool succeeded,
+    required _OrderResult result,
     required String message,
   }) {
-    final pending = succeeded && widget.onCheckout == null;
+    final pending = result == _OrderResult.pending;
+    final succeeded = result == _OrderResult.confirmed;
+    final rejected =
+        result == _OrderResult.rejected ||
+        result == _OrderResult.unknownSubmission;
     final color = pending
         ? AppColors.blue
         : succeeded
@@ -212,15 +358,17 @@ class _CartScreenState extends State<CartScreen> {
           color: color,
           size: 52,
         ),
-        title: Text(
-          succeeded
-              ? (pending ? 'Order processing' : 'Order confirmed')
-              : 'Order not placed',
-        ),
+        title: Text(switch (result) {
+          _OrderResult.pending => 'Order processing',
+          _OrderResult.confirmed => 'Order confirmed',
+          _OrderResult.rejected => 'Order not placed',
+          _OrderResult.unknownSubmission => 'Order status unknown',
+          _OrderResult.cancelled => 'Order cancelled',
+          _OrderResult.attention => 'Order requires review',
+          _OrderResult.inconsistent => 'Order requires review',
+        }),
         content: Text(
-          succeeded
-              ? message
-              : '$message\n\nYour cart is unchanged. Please try again.',
+          rejected ? '$message\n\nYour cart is unchanged.' : message,
           textAlign: TextAlign.center,
         ),
         actionsAlignment: MainAxisAlignment.center,
@@ -228,11 +376,11 @@ class _CartScreenState extends State<CartScreen> {
           TextButton(
             onPressed: () {
               Navigator.of(dialogContext).pop();
-              if (succeeded && Navigator.of(context).canPop()) {
+              if (!rejected && Navigator.of(context).canPop()) {
                 Navigator.of(context).pop();
               }
             },
-            child: Text(succeeded ? 'Continue shopping' : 'Back to cart'),
+            child: Text(rejected ? 'Back to cart' : 'Continue shopping'),
           ),
         ],
       ),
@@ -258,6 +406,18 @@ class _CartScreenState extends State<CartScreen> {
       ),
       body: BlocBuilder<CartCubit, CartState>(
         builder: (context, state) {
+          if (_isWaitingForOrder) {
+            return const Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  CircularProgressIndicator(),
+                  SizedBox(height: AppDimens.spaceM),
+                  Text('Processing your order...'),
+                ],
+              ),
+            );
+          }
           if (state.items.isEmpty) {
             return const Center(
               child: Text(

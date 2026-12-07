@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:donuts_app/screens/home/blocs/cart/cart.dart';
@@ -17,6 +18,12 @@ void main() {
     Map<String, dynamic>? sentOrder;
     Uri? requestUri;
     final client = MockClient((request) async {
+      if (request.method == 'GET') {
+        return http.Response(
+          '{"state":5,"failureReason":"Payment declined"}',
+          200,
+        );
+      }
       requestUri = request.url;
       sentOrder = jsonDecode(request.body) as Map<String, dynamic>;
       return http.Response('{"orderId":"order-1","state":0}', 202);
@@ -38,16 +45,167 @@ void main() {
     await tester.pumpAndSettle();
     expect(sentOrder!['paymentSimulation'], 'transient');
     expect(requestUri!.path, '/orders/simulate-payment');
+    expect(find.text('Order cancelled'), findsOneWidget);
+    expect(find.textContaining('Payment declined'), findsOneWidget);
+    expect(cartCubit.state.items, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+    client.close();
+    await cartCubit.close();
+  });
+
+  testWidgets('waits for completed saga before showing success', (
+    tester,
+  ) async {
+    final cartCubit = _cartWithDonut();
+    var statusRequests = 0;
+    final client = MockClient((request) async {
+      if (request.method == 'POST') {
+        return http.Response('{"orderId":"order-1","state":0}', 202);
+      }
+      expect(request.url.path, '/orders/order-1');
+      statusRequests++;
+      return http.Response(
+        statusRequests == 1 ? '{"state":1}' : '{"state":3}',
+        200,
+      );
+    });
+
+    await tester.pumpWidget(
+      BlocProvider.value(
+        value: cartCubit,
+        child: MaterialApp(home: CartScreen(httpClient: client)),
+      ),
+    );
+    await tester.tap(find.text('Place Order'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('Processing your order...'), findsOneWidget);
+    expect(find.text('Order confirmed'), findsNothing);
+    expect(cartCubit.state.items, isEmpty);
+
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(statusRequests, 2);
+    expect(find.text('Order confirmed'), findsOneWidget);
+    expect(find.textContaining('payment were successful'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    client.close();
+    await cartCubit.close();
+  });
+
+  testWidgets('pending saga times out without claiming success', (
+    tester,
+  ) async {
+    final cartCubit = _cartWithDonut();
+    final pendingRequest = Completer<http.Response>();
+    var statusRequests = 0;
+    final client = MockClient((request) async {
+      if (request.method == 'POST') {
+        return http.Response('{"orderId":"order-2"}', 202);
+      }
+      statusRequests++;
+      return pendingRequest.future;
+    });
+    await tester.pumpWidget(
+      BlocProvider.value(
+        value: cartCubit,
+        child: MaterialApp(home: CartScreen(httpClient: client)),
+      ),
+    );
+    await tester.tap(find.text('Place Order'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 15));
+    await tester.pumpAndSettle();
     expect(find.text('Order processing'), findsOneWidget);
-    expect(find.byIcon(Icons.schedule), findsOneWidget);
     expect(
       find.textContaining('Payment has not been confirmed.'),
       findsOneWidget,
     );
+    expect(find.text('Order confirmed'), findsNothing);
+    expect(cartCubit.state.items, isEmpty);
+    pendingRequest.complete(http.Response('{"state":3}', 200));
+    await tester.pump();
+    expect(statusRequests, 1);
+    expect(find.text('Order processing'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    client.close();
+    await cartCubit.close();
+  });
+
+  testWidgets('unavailable status preserves accepted order as pending', (
+    tester,
+  ) async {
+    final cartCubit = _cartWithDonut();
+    final client = MockClient(
+      (request) async => request.method == 'POST'
+          ? http.Response('{"orderId":"order-3"}', 202)
+          : http.Response('Service unavailable', 503),
+    );
+    await tester.pumpWidget(
+      BlocProvider.value(
+        value: cartCubit,
+        child: MaterialApp(home: CartScreen(httpClient: client)),
+      ),
+    );
+    await tester.tap(find.text('Place Order'));
+    await tester.pumpAndSettle();
+    expect(find.text('Order processing'), findsOneWidget);
+    expect(find.textContaining('HTTP 503'), findsOneWidget);
+    expect(find.text('Order not placed'), findsNothing);
+    expect(cartCubit.state.items, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+    client.close();
+    await cartCubit.close();
+  });
+
+  testWidgets('connection failure during submission does not claim rejection', (
+    tester,
+  ) async {
+    final cartCubit = _cartWithDonut();
+    final client = MockClient(
+      (_) async => throw http.ClientException('Connection interrupted'),
+    );
+    await tester.pumpWidget(
+      BlocProvider.value(
+        value: cartCubit,
+        child: MaterialApp(home: CartScreen(httpClient: client)),
+      ),
+    );
+    await tester.tap(find.text('Place Order'));
+    await tester.pumpAndSettle();
+    expect(find.text('Order status unknown'), findsOneWidget);
     expect(
-      find.textContaining('Follow its status in Order History.'),
+      find.textContaining('Check Order History before trying again'),
       findsOneWidget,
     );
+    expect(find.text('Order not placed'), findsNothing);
+    expect(cartCubit.state.items, hasLength(1));
+    await tester.pumpWidget(const SizedBox.shrink());
+    client.close();
+    await cartCubit.close();
+  });
+
+  testWidgets('attention is not shown as a successful order', (tester) async {
+    final cartCubit = _cartWithDonut();
+    final client = MockClient(
+      (request) async => request.method == 'POST'
+          ? http.Response('{"orderId":"order-4"}', 202)
+          : http.Response(
+              '{"state":"NeedsAttention","failureReason":"Unknown"}',
+              200,
+            ),
+    );
+    await tester.pumpWidget(
+      BlocProvider.value(
+        value: cartCubit,
+        child: MaterialApp(home: CartScreen(httpClient: client)),
+      ),
+    );
+    await tester.tap(find.text('Place Order'));
+    await tester.pumpAndSettle();
+    expect(find.text('Order requires review'), findsOneWidget);
+    expect(find.textContaining('Unknown'), findsOneWidget);
+    expect(find.text('Order confirmed'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
     client.close();
     await cartCubit.close();

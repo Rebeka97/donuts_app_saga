@@ -34,6 +34,11 @@ run on the same machine. The backend guide contains the local demo login.
 The images are served through InventoryService; a placeholder is shown if the
 remote image is unavailable.
 
+After accepting an order, checkout waits up to 15 seconds for the Saga result.
+Only `Completed` is shown as successful; cancellation and operator review are
+shown separately. If the result is still pending or cannot be checked, use
+Order History rather than submitting the order again.
+
 ## Tests
 
 From `frontend`:
