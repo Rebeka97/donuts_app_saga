@@ -31,6 +31,8 @@ migrate_working_dir/
 .flutter-plugins-dependencies
 **/flutter/ephemeral/
 **/Flutter/ephemeral/
+/frontend/linux/
+/frontend/macos/
 .pub-cache/
 .pub/
 /build/

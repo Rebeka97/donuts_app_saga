@@ -1,6 +1,7 @@
 @orderUrl = http://localhost:5101
 @inventoryUrl = http://localhost:5102
 @paymentUrl = http://localhost:5103
+@operatorToken = replace-with-a-local-demo-token
 
 ### Check OrderService
 GET {{orderUrl}}/health
@@ -46,21 +47,27 @@ GET {{orderUrl}}/orders
 
 ### Operator queue: manual review
 GET {{orderUrl}}/orders/operations/attention
+Authorization: Bearer {{operatorToken}}
 
 ### Operator queue: inconsistent terminal events
 GET {{orderUrl}}/orders/operations/inconsistent
+Authorization: Bearer {{operatorToken}}
 
 ### Operator incidents; add ?includeResolved=true to include cleared incidents
 GET {{orderUrl}}/orders/operations/incidents
+Authorization: Bearer {{operatorToken}}
 
 ### List payment records
 GET {{paymentUrl}}/payments
+Authorization: Bearer {{operatorToken}}
 
 ### Inquire about a payment by its idempotency key
 GET {{paymentUrl}}/payments/pay:replace-with-saga-id
+Authorization: Bearer {{operatorToken}}
 
 ### Resolve an unknown payment result after checking the provider
 POST {{paymentUrl}}/payments/reconcile
+Authorization: Bearer {{operatorToken}}
 Content-Type: application/json
 
 {

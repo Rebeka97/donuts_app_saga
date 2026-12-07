@@ -6,8 +6,9 @@ placing orders; see the [backend guide](../backend/README.md).
 
 ## Prerequisites
 
-- [Flutter SDK](https://docs.flutter.dev/get-started/install) with Dart 3.13 or
-  newer. Install its platform prerequisites and run `flutter doctor`.
+- [Flutter SDK](https://docs.flutter.dev/get-started/install) with Dart
+  3.13 or newer in the 3.x series (tested with Flutter 3.47.0). Install its
+  platform prerequisites and run `flutter doctor`.
 - Recommended IDE: [Visual Studio Code](https://code.visualstudio.com/) with
   the Flutter and Dart extensions, or Android Studio with its Flutter plugin.
 - For the recommended web demo, install Chrome. For Windows desktop, install
@@ -64,6 +65,11 @@ flutter test
 - `web/`, `windows/`, `android/`, `ios/`: Flutter platform host projects,
   not copies of the application. Web and Windows are the documented local demo
   targets. Linux and macOS host projects are not included.
+
+Flutter and IDEs may create local folders such as `.dart_tool/`, `build/` and
+platform `ephemeral/` directories. They are generated, ignored by Git and not
+needed in the repository. Flutter can also regenerate ignored Linux/macOS
+plugin files locally; these are not complete platform host projects.
 
 The Android and iOS projects are retained for future mobile development, but
 the current API addresses are hard-coded to `localhost`. On an emulator or

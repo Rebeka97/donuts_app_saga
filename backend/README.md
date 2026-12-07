@@ -12,6 +12,17 @@
 
 The commands below are PowerShell commands run from the **repository root**.
 
+## Directory guide
+
+- `src/auth_service/`, `src/order_service/`, `src/inventory_service/` and
+  `src/payment_service/`: service code and each service's Dockerfile.
+- `src/building_blocks/`: shared message contracts and infrastructure.
+- `tests/`: backend tests.
+- `docker-compose.yml`: runs all four services and RabbitMQ.
+- `saga.http`: example HTTP requests. Set `@operatorToken` to the configured
+  demo token before using protected requests; requests that create orders
+  change the persisted demo data.
+
 ## Run with Docker Compose
 
 Make sure ports 5101-5104 and 5672 are free; stop any previously running local
