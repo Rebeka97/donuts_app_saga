@@ -1,3 +1,5 @@
+name: donuts-saga
+
 services:
   rabbitmq:
     image: rabbitmq:3.13-management
@@ -5,6 +7,75 @@ services:
       - "127.0.0.1:5672:5672"
     volumes:
       - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  auth:
+    build:
+      context: .
+      dockerfile: src/auth_service/Dockerfile
+    ports:
+      - "127.0.0.1:5104:8080"
+    environment:
+      ConnectionStrings__Auth: "Data Source=/data/auth.db"
+    volumes:
+      - auth-data:/data
+
+  inventory:
+    build:
+      context: .
+      dockerfile: src/inventory_service/Dockerfile
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:5102:8080"
+    environment:
+      ConnectionStrings__Inventory: "Data Source=/data/inventory.db"
+      RabbitMq__HostName: rabbitmq
+      Operations__ApiToken: "${OPERATIONS_API_TOKEN:-}"
+    volumes:
+      - inventory-data:/data
+
+  payment:
+    build:
+      context: .
+      dockerfile: src/payment_service/Dockerfile
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:5103:8080"
+    environment:
+      ConnectionStrings__Payments: "Data Source=/data/payments.db"
+      RabbitMq__HostName: rabbitmq
+      Operations__ApiToken: "${OPERATIONS_API_TOKEN:-}"
+    volumes:
+      - payment-data:/data
+
+  order:
+    build:
+      context: .
+      dockerfile: src/order_service/Dockerfile
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:5101:8080"
+    environment:
+      ConnectionStrings__Orders: "Data Source=/data/orders.db"
+      RabbitMq__HostName: rabbitmq
+      Demo__EnablePaymentSimulation: "${ENABLE_PAYMENT_SIMULATION:-false}"
+      Operations__ApiToken: "${OPERATIONS_API_TOKEN:-}"
+    volumes:
+      - order-data:/data
 
 volumes:
   rabbitmq-data:
+  auth-data:
+  inventory-data:
+  payment-data:
+  order-data:

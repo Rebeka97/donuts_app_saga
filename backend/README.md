@@ -1,32 +1,81 @@
-# Local backend
+# Backend
 
-The runnable saga services are in `backend/src`. Start each service in a
-separate terminal from the repository root:
+## Prerequisites
+
+- [Docker Desktop](https://www.docker.com/products/docker-desktop/) with Docker
+  Compose; start Docker Desktop and wait for the engine to become ready.
+- For local development and tests: [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0).
+- Recommended IDE: [Visual Studio Code](https://code.visualstudio.com/) with
+  the C# Dev Kit extension, or Visual Studio 2022 with the ASP.NET and web
+  development workload. Open the repository folder in VS Code or
+  `backend/DonutSaga.sln` in Visual Studio.
+
+The commands below are PowerShell commands run from the **repository root**.
+
+## Run with Docker Compose
+
+Make sure ports 5101-5104 and 5672 are free; stop any previously running local
+copies of these services before starting Compose. The Compose services use
+separate Docker volumes and do not automatically import existing local SQLite
+databases. The Compose project is named `donuts-saga`, so its RabbitMQ volume
+is also separate from the earlier `backend` Compose project. Stop any old
+RabbitMQ container occupying port 5672 first; its volume is not deleted or
+imported.
 
 ```powershell
-docker compose -f backend\docker-compose.yml up -d
+docker compose -f .\backend\docker-compose.yml up -d --build
+docker compose -f .\backend\docker-compose.yml ps
+```
+
+This builds and starts Auth, Inventory, Payment, Order and RabbitMQ. APIs are
+available on `localhost`: Order 5101, Inventory 5102, Payment 5103, Auth 5104.
+RabbitMQ is exposed on port 5672; its management UI is not published. The
+three Saga services wait for RabbitMQ's health check, then reconnect if it
+later becomes unavailable.
+
+To inspect logs or stop the stack without deleting data:
+
+```powershell
+docker compose -f .\backend\docker-compose.yml logs -f
+docker compose -f .\backend\docker-compose.yml down
+```
+
+Do not use `down -v` unless you intend to delete the persisted Docker databases
+and RabbitMQ data.
+
+## Run services locally instead
+
+Use this alternative for debugging in the IDE; do not run it alongside the
+Compose service containers on the same ports. From the repository root, start
+only RabbitMQ:
+
+```powershell
+docker compose -f .\backend\docker-compose.yml up -d rabbitmq
+```
+
+Then run each of these commands in a separate terminal at the repository root:
+
+```powershell
+dotnet run --no-launch-profile --project .\backend\src\auth_service\AuthService.csproj -- --urls http://localhost:5104
 dotnet run --no-launch-profile --project .\backend\src\inventory_service\InventoryService.csproj -- --urls http://localhost:5102
 dotnet run --no-launch-profile --project .\backend\src\payment_service\PaymentService.csproj -- --urls http://localhost:5103
 dotnet run --no-launch-profile --project .\backend\src\order_service\OrderService.csproj -- --urls http://localhost:5101
 ```
 
-They listen on ports 5102, 5103, and 5101 respectively. Start Inventory and
-Payment before submitting an order to Order. The active Saga APIs are in
-`backend/src`. The original starter service projects are retained under
-`backend/legacy/src` and do not expose the Saga endpoints.
+Start Inventory and Payment before submitting orders. When switching between
+local services and Compose, use only one mode at a time; each has separate
+SQLite data but both connect to the configured broker. Pending outbox or
+broker messages may be delivered after switching, including commands associated
+with the other mode's databases. Review and reconcile pending work before
+switching; do not assume an empty or consistent queue.
 
-The authentication API is in `backend/src/auth_service` and listens on port 5104:
-
-```powershell
-dotnet run --no-launch-profile --project .\backend\src\auth_service\AuthService.csproj -- --urls http://localhost:5104
-```
-
-Each stateful service uses its own SQLite database in its project directory:
+When running locally, each stateful service uses its own SQLite database in its project directory:
 AuthService (`auth.db`), OrderService (`orders.db`), InventoryService
 (`inventory.db`), and PaymentService (`payments.db`). Their schemas are created
 at startup. Override database locations with `ConnectionStrings__Auth`,
 `ConnectionStrings__Orders`, `ConnectionStrings__Inventory`, or
 `ConnectionStrings__Payments`. These local database files are ignored by Git.
+Compose stores each database in a separate named volume mounted at `/data`.
 
 InventoryService persists its catalog, available/reserved quantities, and
 processed-command idempotency results. PaymentService persists payment records
@@ -64,12 +113,12 @@ and incidents before deciding how to resolve them; do not assume they succeeded.
 
 PaymentService defaults to a deterministic local fake provider. To exercise
 Stripe test mode, set the following PowerShell environment variables before
-starting PaymentService:
+starting PaymentService locally:
 
 ```powershell
 $env:PaymentProvider__Type = "Stripe"
 $env:PaymentProvider__Stripe__SecretKey = "sk_test_your_test_secret"
-dotnet run --project backend/src/payment_service/PaymentService.csproj -- --urls http://localhost:5103
+dotnet run --project .\backend\src\payment_service\PaymentService.csproj -- --urls http://localhost:5103
 ```
 
 Only a Stripe **test-mode** secret should be used, supplied through the
@@ -106,9 +155,16 @@ events must bind durable queues for those routing keys.
 
 ## Simulating a payment failure
 
-This is an opt-in local demo feature. Use the fake payment provider. Stop the
-running OrderService, then set the variable and restart it in the same
-PowerShell terminal from the repository root:
+This is an opt-in local demo feature. Use the fake payment provider. With
+Compose, set the variable and recreate OrderService from the same terminal:
+
+```powershell
+$env:ENABLE_PAYMENT_SIMULATION = "true"
+docker compose -f .\backend\docker-compose.yml up -d --build order
+```
+
+For local services instead, stop OrderService, then set the variable and
+restart it in the same PowerShell terminal from the repository root:
 
 ```powershell
 $env:Demo__EnablePaymentSimulation = "true"
@@ -141,8 +197,19 @@ review. Provider-status inquiry and alert delivery continue independently.
 ## Operator access and alerts
 
 Order and Payment operator endpoints and Inventory's direct command/test
-endpoints require the same local demo bearer token. Set it in each service's
-PowerShell terminal before starting that service:
+endpoints require the same local demo bearer token. For Compose, set it in the
+terminal and recreate the affected services:
+
+```powershell
+$env:OPERATIONS_API_TOKEN = "replace-with-a-local-demo-token"
+docker compose -f .\backend\docker-compose.yml up -d inventory payment order
+```
+
+Keep `ENABLE_PAYMENT_SIMULATION` set in the same terminal when recreating
+OrderService if simulation should remain enabled.
+
+For local services, set it in each service's PowerShell terminal before
+starting that service:
 
 ```powershell
 $env:Operations__ApiToken = "replace-with-a-local-demo-token"
@@ -163,8 +230,9 @@ through RabbitMQ.
 ### Optional email alerts
 
 Email alerts for both incident types are disabled by default. To enable them,
-configure an SMTP server supporting STARTTLS and set the variables in the
-OrderService terminal before starting it. For example:
+when running the service locally, configure an SMTP server supporting STARTTLS
+and set the variables in the OrderService terminal before starting it. For
+example:
 
 ```powershell
 $env:EmailAlerts__Enabled = "true"
@@ -174,7 +242,7 @@ $env:EmailAlerts__Username = "smtp-user"
 $env:EmailAlerts__Password = "smtp-app-password"
 $env:EmailAlerts__From = "sender@example.com"
 $env:EmailAlerts__To = "operator@example.com"
-dotnet run --project backend/src/order_service/OrderService.csproj -- --urls http://localhost:5101
+dotnet run --project .\backend\src\order_service\OrderService.csproj -- --urls http://localhost:5101
 ```
 
 Replace the example settings with your provider's values; do not commit the
@@ -197,9 +265,11 @@ duplicate; run only one OrderService instance for this demo.
 For example, authenticate PowerShell requests like this:
 
 ```powershell
-$headers = @{ Authorization = "Bearer $env:Operations__ApiToken" }
+$headers = @{ Authorization = "Bearer $env:OPERATIONS_API_TOKEN" }
 Invoke-RestMethod http://localhost:5101/orders/operations/attention -Headers $headers
 ```
+
+For local services, use the value of `$env:Operations__ApiToken` instead.
 
 ### Resuming inventory compensation
 
@@ -267,7 +337,7 @@ cancellation, while the Saga remains paused.
 Run the end-to-end scenarios from the repository root:
 
 ```powershell
-dotnet test backend/tests/donut_saga_tests/DonutSaga.Tests.csproj
+dotnet test .\backend\tests\donut_saga_tests\DonutSaga.Tests.csproj
 ```
 
 AuthService creates a demo account on first startup if it does not already
@@ -283,3 +353,167 @@ sign the user out. Signing out revokes the server session. Order saga state is
 also persisted in SQLite. Switching to PostgreSQL later requires adding its EF
 Core provider and configuring the provider and database connection for each
 service.
+
+## Architecture
+
+The Flutter client calls AuthService for accounts, InventoryService for the
+catalog, and OrderService to submit and track orders. Order, Inventory, and
+Payment then coordinate asynchronously through RabbitMQ. Each service persists
+its own state in a separate SQLite database; there is no distributed database
+transaction.
+
+```mermaid
+flowchart LR
+    Client[Flutter client]
+    Auth[AuthService]
+    Order[Order Service]
+    Inventory[Inventory Service]
+    Payment[Payment Service]
+    Broker[(RabbitMQ)]
+    AuthDb[(auth.db)]
+    OrderDb[(orders.db)]
+    InventoryDb[(inventory.db)]
+    PaymentDb[(payments.db)]
+
+    Client -->|register / sign in| Auth
+    Client -->|read catalog| Inventory
+    Client -->|submit / track order| Order
+    Auth --> AuthDb
+    Order --> OrderDb
+    Inventory --> InventoryDb
+    Payment --> PaymentDb
+    Order <--> Broker
+    Inventory <--> Broker
+    Payment <--> Broker
+```
+
+### Successful order
+
+1. OrderService accepts the order and stores the Saga plus an inventory command
+   in its outbox.
+2. InventoryService reserves the requested stock in its own database and
+   publishes an `InventoryReserved` event.
+3. OrderService receives the event and sends a payment command.
+4. PaymentService processes the payment and publishes its result.
+5. OrderService records the final `Completed` state.
+
+### Failure and recovery
+
+- If stock is unavailable, the order is cancelled without charging the customer.
+- Transient payment errors can be retried; a confirmed payment failure,
+  including a permanent decline, triggers inventory release and cancellation.
+- Unknown payment outcomes, failed compensation and unresolved timeouts move
+  the Saga to `NeedsAttention` rather than retrying indefinitely.
+- A watchdog checks timed-out, non-terminal Sagas and re-schedules recovery
+  commands. If recovery is exhausted or the Saga lifetime expires, the Saga is
+  escalated for review.
+- Conflicting events after a terminal state are persisted as incidents and
+  exposed through operator endpoints.
+
+The service messaging infrastructure uses transactional outboxes and inbox
+deduplication. Command TTLs, retry limits, exponential backoff, jitter, Saga
+lifetime, and worker intervals are configurable. See the sections above for
+implementation and API details.
+
+### Order Saga sequence
+
+The client receives `202 Accepted` when the order is persisted, not when
+payment is complete. All commands and events between the three Saga services
+are delivered asynchronously through RabbitMQ.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Customer
+    participant App as Flutter
+    participant Order as OrderService
+    participant MQ as RabbitMQ
+    participant Inventory as InventoryService
+    participant Payment as PaymentService
+    actor Operator
+
+    Customer->>App: Place order
+    App->>Order: POST /orders
+    Order->>Order: Save order, Saga and reserve command
+    Order-->>App: 202 Accepted with order ID
+    Order->>MQ: inventory.reserve
+    MQ-->>Inventory: Reserve inventory
+    Inventory->>Inventory: Reserve stock in inventory database
+    alt Reservation fails
+        Inventory->>MQ: inventory.reserve.failed
+        MQ-->>Order: InventoryReservationFailedEvent
+        Order->>Order: Save Cancelled
+    else Stock reserved
+        Inventory->>MQ: inventory.reserved
+        MQ-->>Order: InventoryReservedEvent
+        Order->>Order: Save InventoryReserved and payment command
+        Order->>MQ: payment.process
+        MQ-->>Payment: Process payment
+        Payment->>Payment: Process payment and save result
+        alt Payment succeeds
+            Payment->>MQ: payment.completed
+            MQ-->>Order: PaymentCompletedEvent
+            Order->>Order: Save Completed
+        else Confirmed payment failure
+            Payment->>MQ: payment.failed
+            MQ-->>Order: PaymentFailedEvent
+            Order->>Order: Save InventoryReleased and release command
+            Order->>MQ: inventory.release
+            MQ-->>Inventory: Release inventory
+            Inventory->>Inventory: Attempt to restore reserved stock
+            Inventory->>MQ: inventory.released
+            MQ-->>Order: InventoryReleasedEvent
+            Order->>Order: Save Cancelled or NeedsAttention
+        else Unknown payment outcome
+            Payment->>MQ: payment.failed
+            MQ-->>Order: PaymentFailedEvent
+            Order->>Order: Save NeedsAttention and incident
+            Payment->>Payment: Reconcile provider status independently
+            Operator->>Payment: Check status or request best-effort cancellation
+            Operator->>Order: Confirm no charge and resume compensation
+            Order->>MQ: inventory.release
+            MQ-->>Inventory: Release inventory
+            Inventory->>MQ: inventory.released
+            MQ-->>Order: InventoryReleasedEvent
+            Order->>Order: Save Cancelled or NeedsAttention
+        end
+    end
+    loop Track order
+        App->>Order: GET /orders
+        Order-->>App: Current state and audit trail
+        App-->>Customer: Show order status
+    end
+```
+### Saga state machine
+
+`InventoryReleased` is the current state name while the release command is
+being processed; stock is confirmed released only when the corresponding
+event succeeds. `NeedsAttention` is resumed or resolved only by an operator;
+provider inquiry can continue independently without advancing the Saga.
+`PaymentCompleted` exists in the enum but is not assigned by the
+current state machine: a successful payment moves directly to `Completed`.
+
+```mermaid
+stateDiagram-v2
+    [*] --> OrderCreated: Order accepted
+    OrderCreated --> OrderCreated: Watchdog retries reservation
+    OrderCreated --> InventoryReserved: InventoryReservedEvent
+    OrderCreated --> Cancelled: InventoryReservationFailedEvent
+    InventoryReserved --> Completed: PaymentCompletedEvent
+    InventoryReserved --> InventoryReleased: PaymentFailedEvent - confirmed failure
+    InventoryReserved --> NeedsAttention: PaymentFailedEvent - unknown outcome
+    InventoryReserved --> InventoryReserved: Watchdog retries payment
+    InventoryReleased --> Cancelled: InventoryReleasedEvent - success
+    InventoryReleased --> NeedsAttention: InventoryReleasedEvent - failure
+    InventoryReleased --> InventoryReleased: Watchdog retries release
+    NeedsAttention --> InventoryReleased: Operator resumes compensation
+    NeedsAttention --> NeedsAttention: Late events recorded for review
+    NeedsAttention --> Completed: Operator resolution
+    NeedsAttention --> Cancelled: Operator resolution
+    NeedsAttention --> Inconsistent: Operator resolution
+    OrderCreated --> NeedsAttention: Watchdog exhausted or lifetime expired
+    InventoryReserved --> NeedsAttention: Watchdog exhausted or lifetime expired
+    InventoryReleased --> NeedsAttention: Watchdog exhausted or lifetime expired
+    Completed --> Inconsistent: Conflicting terminal event
+    Cancelled --> Inconsistent: Conflicting terminal event
+```
